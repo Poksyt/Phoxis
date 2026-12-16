@@ -1,0 +1,7 @@
+backup/
+__pycache__/
+build/
+dist/
+*.spec
+phoxis/phoxis.dll
+phoxis-dll/target/

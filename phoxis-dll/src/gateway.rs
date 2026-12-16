@@ -1,0 +1,447 @@
+//! Gateway hooks. Phoenix dispatches gateway events through a static table of {name, handler}; the installer lists the
+//! handler slots we need (two identical table copies) after the function table. At load we swap each slot for a
+//! wrapper that sees the event's raw JSON and either calls the original handler or drops the event.
+//!
+//! Handler ABI: fn(out: *mut u64, state, event: *const Event, cx) -> out. `*out = OK` with no other change is what the
+//! original writes for a handled event.
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use crate::json;
+
+const OK: u64 = 0xffff_ffff_ffff_fffe;
+
+// order must match GATEWAY_EVENTS in phoxis/plugins/settings_section.py
+pub const READY: usize = 0;
+pub const MESSAGE_DELETE: usize = 1;
+pub const MESSAGE_DELETE_BULK: usize = 2;
+pub const RELATIONSHIP_REMOVE: usize = 3;
+pub const GUILD_DELETE: usize = 4;
+pub const VOICE_STATE_UPDATE: usize = 5;
+pub const MESSAGE_CREATE: usize = 6;
+pub const MESSAGE_UPDATE: usize = 7;
+pub const INITIAL_GUILD: usize = 8;
+pub const GUILD_CREATE: usize = 9;
+pub const RELATIONSHIP_ADD: usize = 10;
+pub const CHANNEL_CREATE: usize = 11;
+pub const CHANNEL_DELETE: usize = 12;
+pub const CHANNEL_RECIPIENT_REMOVE: usize = 13;
+const EVENTS: usize = 14;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Event {
+    name: *const u8,
+    name_len: usize,
+    json: *const u8,
+    json_len: usize,
+    rest: [u64; 4], // copied along unchanged when we hand Discord a modified event
+}
+
+/// What a plugin wants done with an event.
+enum Act {
+    Pass,
+    Drop,
+    /// hand Discord this JSON instead
+    Replace(String),
+    /// show a deleted message as an edit to it, with this full message JSON
+    DeleteAsUpdate(String),
+}
+
+type Handler = extern "C" fn(*mut u64, *mut c_void, *const Event, *mut c_void) -> *mut u64;
+
+static ORIGINAL: [AtomicUsize; EVENTS] = [const { AtomicUsize::new(0) }; EVENTS];
+
+extern "C" fn wrapper<const E: usize>(out: *mut u64, state: *mut c_void, ev: *const Event, cx: *mut c_void) -> *mut u64 {
+    let json = unsafe { std::str::from_utf8(std::slice::from_raw_parts((*ev).json, (*ev).json_len)).unwrap_or("") };
+    let call = |e: usize, ev: *const Event| -> *mut u64 {
+        match ORIGINAL[e].load(Ordering::Relaxed) {
+            0 => unsafe {
+                *out = OK;
+                out
+            },
+            f => {
+                let f: Handler = unsafe { std::mem::transmute(f) };
+                f(out, state, ev, cx)
+            }
+        }
+    };
+    if E == MESSAGE_CREATE || E == MESSAGE_UPDATE || E == MESSAGE_DELETE {
+        let pending: Vec<(usize, String)> = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+        for (e, j) in &pending {
+            let mut fake = unsafe { *ev };
+            let name: &str = if *e == MESSAGE_DELETE { "MESSAGE_DELETE" } else { "MESSAGE_UPDATE" };
+            (fake.name, fake.name_len) = (name.as_ptr(), name.len());
+            (fake.json, fake.json_len) = (j.as_ptr(), j.len());
+            call(*e, &fake);
+        }
+    }
+    // FakeNitro shows fake emoji/sticker links as the real thing; MessageLogger then sees the shown version
+    let shown = if E == MESSAGE_CREATE || E == MESSAGE_UPDATE { crate::fakenitro::rewrite_incoming(json) } else { None };
+    let json = shown.as_deref().unwrap_or(json);
+    let act = match (on_event(E, json), message_logger(E, json)) {
+        (true, _) => Act::Drop,
+        (false, Act::Pass) => shown.clone().map_or(Act::Pass, Act::Replace),
+        (false, act) => act,
+    };
+    match act {
+        Act::Pass => call(E, ev),
+        Act::Drop => unsafe {
+            *out = OK;
+            out
+        },
+        Act::Replace(j) => {
+            let mut e2 = unsafe { *ev };
+            (e2.json, e2.json_len) = (j.as_ptr(), j.len());
+            call(E, &e2) // `j` outlives the call
+        }
+        Act::DeleteAsUpdate(j) => {
+            let mut e2 = unsafe { *ev };
+            (e2.name, e2.name_len) = ("MESSAGE_UPDATE".as_ptr(), 14);
+            (e2.json, e2.json_len) = (j.as_ptr(), j.len());
+            call(MESSAGE_UPDATE, &e2)
+        }
+    }
+}
+
+const WRAPPERS: [Handler; EVENTS] =
+    [wrapper::<0>, wrapper::<1>, wrapper::<2>, wrapper::<3>, wrapper::<4>, wrapper::<5>, wrapper::<6>, wrapper::<7>, wrapper::<8>, wrapper::<9>,
+     wrapper::<10>, wrapper::<11>, wrapper::<12>, wrapper::<13>];
+
+// ---- MessageLogger: deleted messages stay (in red), edits keep their old text (in gray) ----
+
+struct Logged {
+    json: String,         // the full message, as last seen
+    author: String,
+    history: Vec<String>, // earlier texts, oldest first
+}
+
+#[derive(Default)]
+struct Log {
+    map: HashMap<String, Logged>,
+    order: std::collections::VecDeque<String>,
+    /// deleted messages we keep showing: (message id, channel id, guild id)
+    deleted: Vec<(String, String, Option<String>)>,
+}
+
+fn logged() -> std::sync::MutexGuard<'static, Log> {
+    static L: std::sync::OnceLock<Mutex<Log>> = std::sync::OnceLock::new();
+    L.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn opt(key: &str, default: bool) -> bool {
+    crate::option(&format!("MessageLogger.{key}")).map_or(default, |v| v == "1")
+}
+
+fn listed(key: &str, id: Option<&str>) -> bool {
+    let Some(id) = id else { return false };
+    crate::option(&format!("MessageLogger.{key}")).map_or(false, |l| l.split(|c: char| !c.is_ascii_digit()).any(|x| x == id))
+}
+
+/// The text with each earlier version as gray subtext ("-# "): above it, oldest first (like Vencord), or below it,
+/// newest first.
+fn with_history(text: &str, history: &[String]) -> String {
+    let olds: Vec<String> = history.iter().map(|old| {
+        let old = if old.trim().is_empty() { "(empty)" } else { old.as_str() };
+        old.lines().map(|l| format!("-# {l} (edited)")).collect::<Vec<_>>().join("\n")
+    }).collect();
+    if crate::option("MessageLogger.historyPosition").as_deref() == Some("below") {
+        std::iter::once(text.to_string()).chain(olds.into_iter().rev()).collect::<Vec<_>>().join("\n")
+    } else {
+        olds.into_iter().chain(std::iter::once(text.to_string())).collect::<Vec<_>>().join("\n")
+    }
+}
+
+/// Whether MessageLogger leaves this message alone (Vencord's ignore options).
+fn ignored(m: &str) -> bool {
+    let author = json::object(m, "author");
+    (opt("ignoreBots", false) && author.and_then(|a| json::raw_field(a, "bot")).as_deref() == Some("true"))
+        || (opt("ignoreWebhooks", false) && json::str_field(m, "webhook_id").is_some())
+        || listed("ignoreUsers", author.and_then(|a| json::str_field(a, "id")).as_deref())
+        || listed("ignoreChannels", json::str_field(m, "channel_id").as_deref())
+        || listed("ignoreGuilds", json::str_field(m, "guild_id").as_deref())
+}
+
+/// Events to hand Discord's own handlers at the next message event: puts every logged message back as it really is.
+static PENDING: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
+
+/// "Clear history": forgets old versions and deleted messages, and takes them off the screen.
+pub fn clear_history() {
+    let mut l = logged();
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    for (id, channel, guild) in l.deleted.drain(..) {
+        let g = guild.map_or(String::new(), |g| format!(",\"guild_id\":{}", json::quote(&g)));
+        pending.push((MESSAGE_DELETE, format!("{{\"id\":{},\"channel_id\":{}{g}}}", json::quote(&id), json::quote(&channel))));
+    }
+    for m in l.map.values_mut() {
+        if !m.history.is_empty() {
+            m.history.clear();
+            pending.push((MESSAGE_UPDATE, m.json.clone()));
+        }
+    }
+}
+
+fn message_logger(ev: usize, j: &str) -> Act {
+    if !crate::enabled("MessageLogger") {
+        return Act::Pass;
+    }
+    let me = world().me.clone();
+    match ev {
+        MESSAGE_CREATE => {
+            let id = json::str_field(j, "id");
+            let author = json::object(j, "author").and_then(|a| json::str_field(a, "id"));
+            let (Some(id), Some(author)) = (id, author) else { return Act::Pass };
+            let mut l = logged();
+            if l.map.insert(id.clone(), Logged { json: j.to_string(), author, history: vec![] }).is_none() {
+                l.order.push_back(id);
+                while l.order.len() > 5000 {
+                    if let Some(old) = l.order.pop_front() {
+                        l.map.remove(&old);
+                    }
+                }
+            }
+            Act::Pass
+        }
+        MESSAGE_UPDATE => {
+            let (Some(id), Some(new)) = (json::str_field(j, "id"), json::str_field(j, "content")) else { return Act::Pass };
+            let mut l = logged();
+            let Some(m) = l.map.get_mut(&id) else { return Act::Pass };
+            let old = json::str_field(&m.json, "content").unwrap_or_default();
+            m.json = json::with_field(&m.json, "content", &json::quote(&new));
+            // your own edits never get the history: Discord fills your edit box from the shown text
+            if m.author == me || old == new || !opt("logEdits", true) || ignored(&m.json) {
+                return Act::Pass;
+            }
+            m.history.push(old);
+            Act::Replace(json::with_field(j, "content", &json::quote(&with_history(&new, &m.history))))
+        }
+        MESSAGE_DELETE => {
+            let Some(id) = json::str_field(j, "id") else { return Act::Drop };
+            let mut l = logged();
+            let Some(m) = l.map.remove(&id) else { return Act::Drop }; // not seen since start: just keep it
+            if (m.author == me && opt("ignoreSelf", false)) || !opt("logDeletes", true) || ignored(&m.json) {
+                return Act::Pass;
+            }
+            if let Some(channel) = json::str_field(&m.json, "channel_id") {
+                l.deleted.push((id, channel, json::str_field(&m.json, "guild_id")));
+            }
+            // every line gets the underline+strikethrough marker that redtext.rs turns into plain red text
+            let text = json::str_field(&m.json, "content").unwrap_or_default();
+            let red = text.lines().map(crate::redtext::mark).collect::<Vec<_>>().join("\n");
+            let shown = with_history(&red, &m.history);
+            Act::DeleteAsUpdate(json::with_field(&m.json, "content", &json::quote(&shown)))
+        }
+        MESSAGE_DELETE_BULK => if opt("logDeletes", true) { Act::Drop } else { Act::Pass },
+        _ => Act::Pass,
+    }
+}
+
+/// Swaps the listed handler slots for our wrappers. `slots` is [(event, absolute slot address)].
+pub fn install(slots: &[(usize, usize)]) {
+    for &(ev, slot) in slots {
+        if ev >= EVENTS {
+            continue;
+        }
+        unsafe {
+            let old = *(slot as *const usize);
+            if old != WRAPPERS[ev] as usize {
+                let _ = ORIGINAL[ev].compare_exchange(0, old, Ordering::SeqCst, Ordering::SeqCst);
+                crate::write_mem(slot, &(WRAPPERS[ev] as usize).to_le_bytes());
+            }
+        }
+    }
+}
+
+// ---- state learned from events ----
+
+#[derive(Default)]
+struct World {
+    me: String,
+    names: HashMap<String, String>,   // user id -> display name
+    guilds: HashMap<String, String>,  // guild id -> name
+    voice: HashMap<String, String>,   // user id -> voice channel id
+}
+
+fn world() -> std::sync::MutexGuard<'static, World> {
+    static W: std::sync::OnceLock<Mutex<World>> = std::sync::OnceLock::new();
+    // a panic elsewhere can't leave World in a state that matters here; keep going
+    W.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn display_name(user: &str) -> Option<String> {
+    json::str_field(user, "global_name").or_else(|| json::str_field(user, "username"))
+}
+
+/// Runs a gateway event through the plugins without Discord seeing it, for testing with made-up events
+/// (e.g. from Frida). Returns 1 if the plugins would drop it.
+#[no_mangle]
+pub fn me() -> String {
+    world().me.clone()
+}
+
+#[no_mangle]
+pub extern "C" fn phoxis_debug_event(ev: usize, json: *const u8, len: usize) -> u32 {
+    let j = unsafe { std::str::from_utf8(std::slice::from_raw_parts(json, len)).unwrap_or("") };
+    on_event(ev, j) as u32
+}
+
+/// A READY, from the decoder hook (relationships.rs): the gateway handler table never sees it.
+pub fn on_ready(j: &str) {
+    on_event(READY, j);
+    crate::relationships::on_ready(j);
+}
+
+/// Returns true to drop the event.
+fn on_event(ev: usize, j: &str) -> bool {
+    match ev {
+        INITIAL_GUILD | GUILD_CREATE => {
+            // Phoenix parses READY itself; each server's data arrives here instead
+            let g = json::object(j, "guild").unwrap_or(j);
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| crate::log(&format!("gateway: server data arrives through event {ev}")));
+            crate::fakenitro::on_guild(g);
+            crate::vcnarrator::on_guild(g);
+            let mut w = world();
+            let props = json::object(g, "properties").unwrap_or(g);
+            if let (Some(id), Some(n)) = (json::str_field(g, "id"), json::str_field(props, "name")) {
+                crate::relationships::live_guild(&id, Some(n.clone()), true);
+                w.guilds.insert(id, n);
+            }
+            for vs in json::array_objects(g, "voice_states") {
+                if let (Some(u), Some(c)) = (json::str_field(vs, "user_id"), json::str_field(vs, "channel_id")) {
+                    w.voice.insert(u, c);
+                }
+            }
+            for m in json::array_objects(g, "members") {
+                if let Some(u) = json::object(m, "user") {
+                    if let (Some(id), Some(n)) = (json::str_field(u, "id"), display_name(u)) {
+                        w.names.entry(id).or_insert(n);
+                    }
+                }
+            }
+            false
+        }
+        MESSAGE_CREATE => {
+            // your own user id: the echo of a message you sent carries the nonce we saw going out
+            if let Some(nonce) = json::str_field(j, "nonce") {
+                if crate::fakenitro::sent_nonce(&nonce) {
+                    if let Some(id) = json::object(j, "author").and_then(|a| json::str_field(a, "id")) {
+                        world().me = id;
+                    }
+                }
+            }
+            false
+        }
+        READY => {
+            crate::fakenitro::on_ready(j);
+            let mut w = world();
+            if let Some(user) = json::object(j, "user") {
+                w.me = json::str_field(user, "id").unwrap_or_default();
+            }
+            for u in json::array_objects(j, "users") {
+                if let (Some(id), Some(n)) = (json::str_field(u, "id"), display_name(u)) {
+                    w.names.insert(id, n);
+                }
+            }
+            for g in json::array_objects(j, "guilds") {
+                let props = json::object(g, "properties").unwrap_or(g);
+                if let (Some(id), Some(n)) = (json::str_field(g, "id"), json::str_field(props, "name")) {
+                    w.guilds.insert(id, n);
+                }
+                for vs in json::array_objects(g, "voice_states") {
+                    if let (Some(u), Some(c)) = (json::str_field(vs, "user_id"), json::str_field(vs, "channel_id")) {
+                        w.voice.insert(u, c);
+                    }
+                }
+            }
+            false
+        }
+        RELATIONSHIP_ADD => {
+            if json::raw_field(j, "type").as_deref() == Some("1") {
+                if let Some(id) = json::str_field(j, "id") {
+                    let name = json::object(j, "user").and_then(display_name);
+                    crate::relationships::live_friend(&id, name, true);
+                }
+            }
+            false
+        }
+        CHANNEL_CREATE => {
+            if json::raw_field(j, "type").as_deref() == Some("3") {
+                if let Some(id) = json::str_field(j, "id") {
+                    crate::relationships::live_group(&id, &crate::relationships::group_title(j), true);
+                }
+            }
+            false
+        }
+        CHANNEL_DELETE => {
+            if json::raw_field(j, "type").as_deref() == Some("3") {
+                if let Some(id) = json::str_field(j, "id") {
+                    let name = crate::relationships::live_group(&id, "", false).unwrap_or_else(|| crate::relationships::group_title(j));
+                    if crate::enabled("RelationshipNotifier") {
+                        crate::notify::show("Group DM removed", &format!("You are no longer in the group {name}."));
+                    }
+                }
+            }
+            false
+        }
+        CHANNEL_RECIPIENT_REMOVE => {
+            // someone left or was removed from a group DM; only you being removed matters here
+            let who = json::object(j, "user").and_then(|u| json::str_field(u, "id"));
+            if who.is_some() && who == Some(world().me.clone()) && crate::enabled("RelationshipNotifier") {
+                if let Some(id) = json::str_field(j, "channel_id") {
+                    let name = crate::relationships::live_group(&id, "", false).unwrap_or_else(|| "a group DM".into());
+                    crate::notify::show("Group DM removed", &format!("You were removed from the group {name}."));
+                }
+            }
+            false
+        }
+        RELATIONSHIP_REMOVE => {
+            if let Some(id) = json::str_field(j, "id") {
+                crate::relationships::live_friend(&id, None, false);
+            }
+            if crate::enabled("RelationshipNotifier") {
+                let id = json::str_field(j, "id").unwrap_or_default();
+                let name = world().names.get(&id).cloned().unwrap_or_else(|| format!("User {id}"));
+                let text = match json::raw_field(j, "type").as_deref() {
+                    Some("3") => format!("{name}'s friend request was removed."),
+                    Some("4") => format!("Your friend request to {name} was removed."),
+                    _ => format!("{name} is no longer on your friends list."),
+                };
+                crate::notify::show("Friend removed", &text);
+            }
+            false
+        }
+        GUILD_DELETE => {
+            if json::raw_field(j, "unavailable").as_deref() != Some("true") {
+                crate::relationships::live_guild(&json::str_field(j, "id").unwrap_or_default(), None, false);
+            }
+            if crate::enabled("RelationshipNotifier") && json::raw_field(j, "unavailable").as_deref() != Some("true") {
+                let id = json::str_field(j, "id").unwrap_or_default();
+                let name = world().guilds.remove(&id).unwrap_or_else(|| format!("Server {id}"));
+                crate::notify::show("Server removed", &format!("You are no longer in {name}."));
+            }
+            false
+        }
+        VOICE_STATE_UPDATE => {
+            let user = json::str_field(j, "user_id").unwrap_or_default();
+            let channel = json::str_field(j, "channel_id"); // None when leaving voice
+            let mut w = world();
+            if let Some(n) = json::object(j, "member").and_then(|m| json::object(m, "user")).and_then(display_name) {
+                w.names.insert(user.clone(), n);
+            }
+            let mine = w.voice.get(&w.me).cloned();
+            let before = match &channel {
+                Some(c) => w.voice.insert(user.clone(), c.clone()),
+                None => w.voice.remove(&user),
+            };
+            if crate::enabled("VcNarrator") {
+                let name = w.names.get(&user).cloned();
+                crate::vcnarrator::on_voice(j, &user, &w.me, before.as_deref(), channel.as_deref(), mine.as_deref(), name.as_deref());
+            }
+            false
+        }
+        _ => false,
+    }
+}

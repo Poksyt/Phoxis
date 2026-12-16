@@ -1,0 +1,136 @@
+//! The Plugins page's search field and Show All / Enabled / Disabled dropdown.
+//! Phoenix's own text inputs need a state object we can't create yet, so the search field is a text button: clicking it
+//! sends what you type to the field (captured in Discord's window procedure) until Enter, Escape or a click elsewhere. The dropdown is a Discord
+//! button that opens a (dark) native menu. Both change state read by the page; `poke` makes Discord redraw it.
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::Mutex;
+
+type Hwnd = *mut c_void;
+
+/// Which plugins the Plugins page shows: 0 all, 1 enabled, 2 disabled.
+pub static FILTER: AtomicU8 = AtomicU8::new(0);
+pub static FILTERS: [&str; 3] = ["Show All", "Enabled", "Disabled"];
+static QUERY: Mutex<String> = Mutex::new(String::new());
+
+/// The search text, lower-cased.
+pub fn query() -> String {
+    QUERY.lock().map(|q| q.to_lowercase()).unwrap_or_default()
+}
+
+/// What the search field shows: the query (with a caret while typing), or the placeholder. Leaked once per change:
+/// Discord keeps &'static str.
+pub fn shown() -> (&'static str, bool) {
+    static LAST: Mutex<(String, &'static str)> = Mutex::new((String::new(), ""));
+    let mut q = QUERY.lock().map(|q| q.clone()).unwrap_or_default();
+    if ACTIVE.load(Ordering::Relaxed) {
+        q.push(if BLINK.load(Ordering::Relaxed) { '|' } else { ' ' });
+    } else if q.is_empty() {
+        return ("Search for a plugin...", true);
+    }
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.0 != q {
+        *last = (q.clone(), Box::leak(q.into_boxed_str()));
+    }
+    (last.1, false)
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetCursorPos(p: *mut [i32; 2]) -> i32;
+    fn ScreenToClient(h: Hwnd, p: *mut [i32; 2]) -> i32;
+    fn PostMessageW(h: Hwnd, m: u32, w: usize, l: isize) -> i32;
+}
+
+/// Where the search field's / dropdown's button was clicked (screen coordinates).
+static AT: Mutex<[i32; 2]> = Mutex::new([0, 0]);
+
+/// Makes Discord redraw the page. Discord redraws when hover changes, so this moves its idea of the mouse onto the
+/// button that was clicked and off it again (posted mouse moves; the real pointer doesn't move).
+pub fn poke() {
+    let main = crate::dblclick::main_window();
+    if main.is_null() {
+        return;
+    }
+    let mut p = *AT.lock().unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        ScreenToClient(main, &mut p);
+        for (dx, dy) in [(0, 0), (0, -60), (0, 0), (0, -60)] {
+            PostMessageW(main, 0x0200, 0, (((p[1] + dy) as isize & 0xffff) << 16) | ((p[0] + dx) as isize & 0xffff));
+        }
+    }
+}
+
+/// The dropdown's click handler: Discord-style menu of the three filters under the button.
+pub extern "C" fn menu(_: *mut c_void, _: *mut c_void) {
+    let mut p = [0i32; 2];
+    unsafe { GetCursorPos(&mut p) };
+    *AT.lock().unwrap_or_else(|e| e.into_inner()) = p;
+    std::thread::spawn(move || {
+        if let Some(k) = crate::popup::dropdown(&FILTERS, FILTER.load(Ordering::Relaxed) as usize, p) {
+            FILTER.store(k as u8, Ordering::Relaxed);
+            poke();
+        }
+    });
+}
+
+/// While true, typing goes to the search field (see `key`), not to Discord.
+pub static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// The search field's click handler: start typing into it.
+pub extern "C" fn search(_: *mut c_void, _: *mut c_void) {
+    let mut p = [0i32; 2];
+    unsafe { GetCursorPos(&mut p) };
+    *AT.lock().unwrap_or_else(|e| e.into_inner()) = p;
+    if !ACTIVE.swap(true, Ordering::Relaxed) {
+        std::thread::spawn(|| {
+            while ACTIVE.load(Ordering::Relaxed) {
+                BLINK.fetch_xor(true, Ordering::Relaxed);
+                poke();
+                std::thread::sleep(std::time::Duration::from_millis(530));
+            }
+        });
+    }
+    BLINK.store(true, Ordering::Relaxed);
+    poke();
+}
+
+/// Caret shown (it blinks while typing).
+static BLINK: AtomicBool = AtomicBool::new(true);
+
+/// Keyboard and mouse messages of Discord's window while the field is active. True: handled, Discord must not see it.
+pub fn key(msg: u32, wp: usize) -> bool {
+    if !ACTIVE.load(Ordering::Relaxed) {
+        return false;
+    }
+    match msg {
+        0x0201 | 0x0204 => {
+            // a click anywhere ends typing (a click on the field starts it again)
+            ACTIVE.store(false, Ordering::Relaxed);
+            poke();
+            false
+        }
+        0x0102 => {
+            // WM_CHAR
+            let mut q = QUERY.lock().unwrap_or_else(|e| e.into_inner());
+            match wp {
+                8 => {
+                    q.pop();
+                }
+                0x1b => {
+                    q.clear();
+                    ACTIVE.store(false, Ordering::Relaxed);
+                }
+                0x0d => ACTIVE.store(false, Ordering::Relaxed),
+                c if c >= 0x20 => q.extend(char::from_u32(c as u32)),
+                _ => {}
+            }
+            drop(q);
+            BLINK.store(true, Ordering::Relaxed); // typing shows the caret
+            poke();
+            true
+        }
+        0x0100 | 0x0101 | 0x0104 | 0x0105 => true, // key down/up: the WM_CHAR above is enough; Escape must not close settings
+        _ => false,
+    }
+}
