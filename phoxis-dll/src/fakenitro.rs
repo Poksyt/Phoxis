@@ -248,7 +248,15 @@ extern "C" fn body_hook(out: *mut c_void, ptr: *const u8, len: usize) -> *mut c_
             n.remove(0);
         }
     }
-    match rewrite_outgoing(body) {
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if SAID.fetch_add(1, Ordering::Relaxed) < 20 {
+        crate::log(&format!("body hook: nonce {}, content {}", json::str_field(body, "nonce").is_some(), json::str_field(body, "content").is_some()));
+    }
+    // MessageLogger's old-version lines never leave with an edit
+    let cleaned = json::str_field(body, "content").and_then(|c| crate::gateway::strip_history(&c))
+        .map(|c| json::with_field(body, "content", &json::quote(&c)));
+    let body = cleaned.as_deref().unwrap_or(body);
+    match rewrite_outgoing(body).or(cleaned.clone()) {
         Some(new) => {
             copy(out, new.as_ptr(), new.len()) // copies, so `new` can go afterwards
         }

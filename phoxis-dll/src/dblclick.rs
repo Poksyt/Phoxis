@@ -78,13 +78,12 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       }
       continue
     }
-    # only a double-click on a message's text counts (not channels, names, embeds or empty space): the point must be
-    # inside a 'message-content-<id>' element, whose parent is the message row 'chat-messages-<channel>-<id>'
+    # only a double-click on a message counts (its text, embeds or images; not channels or anything else): the point
+    # must be inside a message row 'chat-messages-<channel>-<id>' (image-only messages have no 'message-content-<id>')
     $e = [Windows.Automation.AutomationElement]::FromPoint((New-Object Windows.Point([double]$p[1], [double]$p[2])))
-    while ($e -and -not $e.Current.AutomationId.StartsWith('message-content-')) { $e = $walk.GetParent($e) }
+    while ($e -and -not $e.Current.AutomationId.StartsWith('chat-messages-')) { $e = $walk.GetParent($e) }
     if (-not $e) { continue }
-    $row = $walk.GetParent($e)
-    $top = if ($row) { $row.Current.BoundingRectangle.Y } else { $e.Current.BoundingRectangle.Y }
+    $top = $e.Current.BoundingRectangle.Y
     $w = [Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$p[0])
     $all = $w.FindAll('Descendants', $button)
     # the hovered message's toolbar floats just above its row. Your own messages only expose Edit there, so with

@@ -136,7 +136,55 @@ struct Log {
 
 fn logged() -> std::sync::MutexGuard<'static, Log> {
     static L: std::sync::OnceLock<Mutex<Log>> = std::sync::OnceLock::new();
-    L.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    L.get_or_init(|| {
+        // what was logged before Discord restarted: messages loaded from history afterwards don't arrive as events,
+        // so without this an edit or delete of them couldn't be shown
+        std::thread::spawn(save_loop);
+        Mutex::new(load_log())
+    }).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The log on disk, one message per line: {"a": author, "h": [earlier texts], "m": message}.
+fn log_path() -> std::path::PathBuf {
+    crate::home().join("cache").join("messages.jsonl")
+}
+
+static LOG_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn load_log() -> Log {
+    let mut l = Log::default();
+    for line in std::fs::read_to_string(log_path()).unwrap_or_default().lines() {
+        let (Some(author), Some(m)) = (json::str_field(line, "a"), json::object(line, "m")) else { continue };
+        let Some(id) = json::str_field(m, "id") else { continue };
+        let history = json::field_array_strings(line, "h");
+        if l.map.insert(id.clone(), Logged { json: m.to_string(), author, history }).is_none() {
+            l.order.push_back(id);
+        }
+    }
+    l
+}
+
+fn save_loop() {
+    loop {
+        // soon after each change: Discord can be closed seconds after you send something
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if !LOG_CHANGED.swap(false, Ordering::Relaxed) {
+            continue;
+        }
+        let text = {
+            let l = logged();
+            l.order.iter().filter_map(|id| l.map.get(id)).map(|m| {
+                let h = m.history.iter().map(|t| json::quote(t)).collect::<Vec<_>>().join(",");
+                format!("{{\"a\":{},\"h\":[{h}],\"m\":{}}}\n", json::quote(&m.author), m.json)
+            }).collect::<String>()
+        };
+        let path = log_path();
+        let tmp = path.with_extension("tmp");
+        let _ = std::fs::create_dir_all(crate::home().join("cache"));
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
 }
 
 fn opt(key: &str, default: bool) -> bool {
@@ -150,6 +198,13 @@ fn listed(key: &str, id: Option<&str>) -> bool {
 
 /// The text with each earlier version as gray subtext ("-# "): above it, oldest first (like Vencord), or below it,
 /// newest first.
+/// `content` without the "-# old text (edited)" lines with_history adds, or None when it has none: your edit box
+/// starts with them when you edit a message that has history.
+pub fn strip_history(content: &str) -> Option<String> {
+    let is_old = |l: &str| l.starts_with("-# ") && l.ends_with(" (edited)");
+    content.lines().any(is_old).then(|| content.lines().filter(|l| !is_old(l)).collect::<Vec<_>>().join("\n"))
+}
+
 fn with_history(text: &str, history: &[String]) -> String {
     let olds: Vec<String> = history.iter().map(|old| {
         let old = if old.trim().is_empty() { "(empty)" } else { old.as_str() };
@@ -189,6 +244,7 @@ pub fn clear_history() {
             pending.push((MESSAGE_UPDATE, m.json.clone()));
         }
     }
+    LOG_CHANGED.store(true, Ordering::Relaxed);
 }
 
 fn message_logger(ev: usize, j: &str) -> Act {
@@ -196,6 +252,9 @@ fn message_logger(ev: usize, j: &str) -> Act {
         return Act::Pass;
     }
     let me = world().me.clone();
+    if matches!(ev, MESSAGE_CREATE | MESSAGE_UPDATE | MESSAGE_DELETE) {
+        LOG_CHANGED.store(true, Ordering::Relaxed);
+    }
     match ev {
         MESSAGE_CREATE => {
             let id = json::str_field(j, "id");
@@ -218,8 +277,9 @@ fn message_logger(ev: usize, j: &str) -> Act {
             let Some(m) = l.map.get_mut(&id) else { return Act::Pass };
             let old = json::str_field(&m.json, "content").unwrap_or_default();
             m.json = json::with_field(&m.json, "content", &json::quote(&new));
-            // your own edits never get the history: Discord fills your edit box from the shown text
-            if m.author == me || old == new || !opt("logEdits", true) || ignored(&m.json) {
+            // your own edits get it too: Discord fills the edit box from the shown text, so the old lines are taken
+            // out again when the edit is sent (strip_history, from fakenitro's body hook)
+            if (m.author == me && opt("ignoreSelf", false)) || old == new || !opt("logEdits", true) || ignored(&m.json) {
                 return Act::Pass;
             }
             m.history.push(old);
@@ -228,7 +288,10 @@ fn message_logger(ev: usize, j: &str) -> Act {
         MESSAGE_DELETE => {
             let Some(id) = json::str_field(j, "id") else { return Act::Drop };
             let mut l = logged();
-            let Some(m) = l.map.remove(&id) else { return Act::Drop }; // not seen since start: just keep it
+            let Some(m) = l.map.remove(&id) else {
+                crate::log("MessageLogger: a message it never saw was deleted");
+                return Act::Drop; // not seen since start: just keep it
+            };
             if (m.author == me && opt("ignoreSelf", false)) || !opt("logDeletes", true) || ignored(&m.json) {
                 return Act::Pass;
             }
@@ -469,5 +532,25 @@ fn on_event(ev: usize, j: &str) -> bool {
             false
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_saved_line() {
+        let line = r#"{"a":"1","h":["old \"one\""],"m":{"id":"5","content":"x","author":{"id":"1"}}}"#;
+        let m = json::object(line, "m").unwrap();
+        assert_eq!(json::str_field(m, "id").as_deref(), Some("5"));
+        assert_eq!(json::field_array_strings(line, "h"), vec!["old \"one\"".to_string()]);
+        assert_eq!(json::str_field(line, "a").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn strips_history() {
+        assert_eq!(strip_history("-# hi (edited)\nhello").as_deref(), Some("hello"));
+        assert_eq!(strip_history("plain"), None);
     }
 }

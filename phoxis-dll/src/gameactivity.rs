@@ -41,6 +41,37 @@ pub fn knows_place() -> bool {
     hit(p).is_some()
 }
 
+/// Whether Discord's theme is light, read off the screen just below the mic button (Discord has many themes and
+/// gradients; this is the colour actually behind the panel). Rechecked every 2 seconds.
+fn light_theme() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDC(h: *mut c_void) -> *mut c_void;
+        fn ReleaseDC(h: *mut c_void, dc: *mut c_void) -> i32;
+    }
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn GetPixel(dc: *mut c_void, x: i32, y: i32) -> u32;
+    }
+    static LAST: std::sync::Mutex<Option<(bool, std::time::Instant)>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((light, at)) = *last {
+        if at.elapsed().as_secs() < 2 {
+            return light;
+        }
+    }
+    let Some((r, _)) = *MUTE.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
+    let c = unsafe {
+        let dc = GetDC(std::ptr::null_mut());
+        let c = GetPixel(dc, r[0] + r[2] / 2, r[1] + r[3] + 4);
+        ReleaseDC(std::ptr::null_mut(), dc);
+        c
+    };
+    let light = c != 0xffff_ffff && (c & 0xff) * 299 + (c >> 8 & 0xff) * 587 + (c >> 16 & 0xff) * 114 > 128_000;
+    *last = Some((light, std::time::Instant::now()));
+    light
+}
+
 pub fn set_mute_rect(r: [i32; 4]) {
     *MUTE.lock().unwrap_or_else(|e| e.into_inner()) = Some((r, std::time::Instant::now()));
 }
@@ -251,15 +282,28 @@ pub fn panel_button(row: *mut u8, cx: *mut c_void) -> *mut u8 {
         *st.add(0x27c) = 4; // justify_content: Center
         *st.add(0x277) = 1; // display: Flex, so the centring below applies (as Discord's own icon boxes)
         let state = STATE.load(std::sync::atomic::Ordering::Relaxed);
-        if state > 0 {
-            // like Discord's own icon buttons: a translucent box on hover, a bit stronger while pressed
+        // like Discord's own icon buttons: a translucent box on hover, a bit stronger while pressed. While the game
+        // is hidden the box is always there, a darker patch as behind a muted mic (measured off Discord's).
+        // On light themes it is a lighter patch instead (also measured).
+        let light = light_theme();
+        let patch = if light { 1.0 } else { 0.0 };
+        let color = match (off, state) {
+            (true, 2) => Some([0.0, 0.0, patch, if light { 0.3 } else { 0.36 }]),
+            (true, 1) => Some([0.0, 0.0, patch, if light { 0.2 } else { 0.28 }]),
+            (true, _) => Some([0.0, 0.0, patch, if light { 0.12 } else { 0.2 }]),
+            (false, 2) => Some([0.0, 0.0, 0.6, 0.24]),
+            (false, 1) => Some([0.0, 0.0, 0.6, 0.14]),
+            _ => None,
+        };
+        if let Some(c) = color {
             let bg = st.add(0x150); // Background { tag: Solid, color_space, solid: Hsla, .. } (0x48 bytes)
             std::ptr::write_bytes(bg, 0, 0x48);
-            *(bg.add(8) as *mut [f32; 4]) = [0.0, 0.0, 0.6, if state == 2 { 0.24 } else { 0.14 }];
+            *(bg.add(8) as *mut [f32; 4]) = c;
         }
         if off {
             *(st.add(0x88) as *mut u32) = 1; // text color: Some(red)
-            *(st.add(0x8c) as *mut [f32; 4]) = [0.0, 0.8, 0.6, 1.0];
+            // the muted mic's red, a deeper one on light themes
+            *(st.add(0x8c) as *mut [f32; 4]) = if light { [0.989, 0.65, 0.45, 1.0] } else { [0.993, 0.59, 0.51, 1.0] };
         }
         let leaf = IconLeaf { kind: 6, size: 20.0, zero: [0; 16], id: crate::icon(ICON_GAME_CONTROLLER), one: 1 };
         node = icon_child(node, &leaf);
