@@ -33,7 +33,8 @@ FN_ORDER = ['plain', 'div', 'style1', 'style2', 'style3', 'spacing', 'spacing2',
             'ready_slot', 'stream_allowed', 'stream_presets', 'premium_caps',
             'call_idle', 'vol_to_pos', 'vol_scale', 'vol_clamp',
             'sci_route', 'metrics_route', 'dsn1', 'dsn2', 'sci_event', 'trust_link', 'danger_ext',
-            'node_new', 'node_style', 'icon_child', 'node_id']  # must match `enum F` in phoxis-dll/src/lib.rs
+            'node_new', 'node_style', 'icon_child', 'node_id',
+            'privacy_capture', 'privacy_seen', 'privacy_set']  # must match `enum F` in phoxis-dll/src/lib.rs
 # after the function table: u32 count, then (u32 event index, u32 slot rva); must match `enum Ev` in phoxis-dll
 GATEWAY_EVENTS = ['READY', 'MESSAGE_DELETE', 'MESSAGE_DELETE_BULK', 'RELATIONSHIP_REMOVE', 'GUILD_DELETE', 'VOICE_STATE_UPDATE',
                   'MESSAGE_CREATE', 'MESSAGE_UPDATE', 'INITIAL_GUILD', 'GUILD_CREATE', 'RELATIONSHIP_ADD',
@@ -132,6 +133,54 @@ def patch_exe(exe, ctx):
 
 def _unsupported(what):
     return RuntimeError(f'{what} not found: this Discord version is not supported yet')
+
+
+def _privacy_toggle(exe):
+    """Settings > Activity Privacy's switches: each one's closure `{h0, h1, kind}` (a weak handle to Discord's client and
+    the setting) calls set(kind, value, h0, h1, app); kind 3 is "Share my activity". Returns (setter rva, rel32 file
+    offsets of the closure's call to it, rel32 file offsets of the calls that hand such a closure to a switch)."""
+    pat = re.escape(bytes.fromhex('4883ec288a4110')) + rb'\x4c\x8b\x01\x4c\x8b\x51\x08\x4c\x89\x4c\x24\x20\x89\xc1\x4d\x89\xd1\xe8(....)'
+    ms = list(re.finditer(pat, exe, re.S))
+    if len(ms) != 1:
+        raise _unsupported('activity privacy toggle')
+    m = ms[0]
+    closure = pe.off_to_rva(exe, m.start())
+    seen = [m.start(1)]
+    setter = pe.off_to_rva(exe, m.start(1)) + 4 + struct.unpack('<i', m.group(1))[0]
+    capture = []
+    for v in re.finditer(re.escape(struct.pack('<Q', BASE + closure) * 3), exe):  # the closure's vtable (call fns)
+        vt = pe.off_to_rva(exe, v.start()) - 0x18
+        for fn in {_function(exe, pe.off_to_rva(exe, r))[0] for r in _code_refs(exe, vt)}:
+            for c in _direct_callers(exe, fn):
+                b0, b1 = (pe.rva_to_off(exe, x) for x in _function(exe, c))
+                for k in re.finditer(rb'(?=\xe8(....))', exe[b0:b1], re.S):  # lookahead: calls can overlap other bytes
+                    at = b0 + k.start(1)
+                    if pe.off_to_rva(exe, at) + 4 + struct.unpack('<i', k.group(1))[0] == fn:
+                        capture.append((at, fn))
+    if not capture:
+        raise _unsupported('activity privacy switch')
+    return setter, seen, capture
+
+
+def _observer_stub(data, va, slot_name, f, target):
+    """Appends a stub that calls the function phoxis.dll writes into f[slot_name] (an 8-byte slot it also appends;
+    skipped while 0) with the caller's rcx, rdx, r8, r9, then jumps to target with every register and the stack as the
+    caller left them. Returns the stub's rva."""
+    if not f[slot_name]:  # several stubs may share one slot: phoxis.dll fills only the one the table names
+        data += bytes(-len(data) % 8)
+        f[slot_name] = va + len(data)
+        struct.pack_into('<I', data, 12 + 4 * FN_ORDER.index(slot_name), f[slot_name])
+        data += bytes(8)
+    stub = va + len(data)
+    c = bytearray(b'\x48\x83\x3d') + struct.pack('<i', f[slot_name] - (stub + 8)) + b'\x00'   # cmp qword [slot], 0
+    c += b'\x74\x1a'                                                                       # je done
+    c += b'\x51\x52\x41\x50\x41\x51\x48\x83\xec\x28'                                   # push rcx, rdx, r8, r9; sub rsp, 0x28
+    c += b'\xff\x15' + struct.pack('<i', f[slot_name] - (stub + len(c) + 6))                # call [slot]
+    c += b'\x48\x83\xc4\x28\x41\x59\x41\x58\x5a\x59'                                   # add rsp, 0x28; pop r9, r8, rdx, rcx
+    assert len(c) == 10 + 0x1a
+    c += b'\xe9' + struct.pack('<i', target - (stub + len(c) + 5))                         # done: jmp target
+    data += c
+    return stub
 
 
 def _ready_apply(exe):
@@ -716,6 +765,7 @@ def _add_phoxis_section(exe, plain):
     panel_site, f['panel_child'] = _panel_child_site(exe)
     f.update(_panel_parts(exe))
     ready_apply, ready_calls = _ready_apply(exe)
+    f['privacy_set'], privacy_seen_calls, privacy_capture_calls = _privacy_toggle(exe)
     f['stream_allowed'], f['stream_presets'] = _stream_quality(exe)
     f['premium_caps'] = _premium_caps(exe)
     f.update(_voice_sites(exe))
@@ -724,7 +774,7 @@ def _add_phoxis_section(exe, plain):
              sci_event=nt['sci_event'], trust_link=tr['trust_link'], danger_ext=tr['danger_ext'])
 
     va = pe.next_va(exe)
-    f['vol_scale'] = f['ready_slot'] = 0  # set below
+    f['vol_scale'] = f['ready_slot'] = f['privacy_capture'] = f['privacy_seen'] = 0  # set below
     data = bytearray(b'PHOXIS01' + struct.pack('<I', len(FN_ORDER)) + struct.pack(f'<{len(FN_ORDER)}I', *(f[k] for k in FN_ORDER)))
     slots = _gateway_slots(exe)
     data += struct.pack('<I', len(slots)) + b''.join(struct.pack('<II', i, slot) for i, slot in slots)
@@ -742,6 +792,7 @@ def _add_phoxis_section(exe, plain):
     panel_stub = va + len(data)
     pcode = bytearray(b'\x48\x83\xec\x28' b'\x48\x89\x4c\x24\x30' b'\x48\x89\x54\x24\x38')  # sub rsp,0x28; save rcx, rdx
     pcode += b'\xba' + struct.pack('<I', PAGE_PANEL_BUTTON)                                        # edx = page (rcx = row)
+    pcode += b'\x49\x89\xf8\x49\x89\xf1'                         # r8 = window, r9 = cx (rdi, rsi of the render function)
     pcode += b'\xff\x15' + struct.pack('<i', iat - (panel_stub + len(pcode) + 6))                    # call [iat] phoxis_page
     # rcx = the row phoxis_page returns: `child` consumes the row and returns the new one (in 2.0.101652 it moves)
     pcode += b'\x48\x89\xc1' b'\x48\x8b\x54\x24\x38' b'\x48\x83\xc4\x28'                  # mov rcx, rax; restore rdx; add rsp,0x28
@@ -763,6 +814,10 @@ def _add_phoxis_section(exe, plain):
     assert len(rc) == 10 + 0x20
     rc += b'\xe9' + struct.pack('<i', ready_apply - (ready_stub + len(rc) + 5))  # done: jmp apply
     data += rc + bytes(-len(rc) % 8)
+    # GameActivityToggle: learn the "Share my activity" handle when Activity Privacy builds its switches, and see that
+    # switch being flipped (so the panel button follows it)
+    capture_stubs = {fn: _observer_stub(data, va, 'privacy_capture', f, fn) for fn in {fn for _, fn in privacy_capture_calls}}
+    seen_stub = _observer_stub(data, va, 'privacy_seen', f, f['privacy_set'])
     # VolumeBooster: the volume curves read their 6.0 from here instead (phoxis writes 20*log10(2*multiplier) into it)
     f['vol_scale'] = va + len(data)
     struct.pack_into('<I', data, 12 + 4 * FN_ORDER.index('vol_scale'), f['vol_scale'])
@@ -772,6 +827,10 @@ def _add_phoxis_section(exe, plain):
     _rel32(exe, panel_site, panel_stub)
     for site in ready_calls:
         _rel32(exe, site, ready_stub)
+    for site, fn in privacy_capture_calls:
+        _rel32(exe, site, capture_stubs[fn])
+    for site in privacy_seen_calls:
+        _rel32(exe, site, seen_stub)
     for key, slot in (('vol_scale_sites', 0), ('pos_max_d', 8), ('pos_max_f', 16), ('vol_max_f', 20)):
         for site in f[key]:
             struct.pack_into('<i', exe, pe.rva_to_off(exe, site), f['vol_scale'] + slot - (site + 4))

@@ -7,6 +7,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::Kind;
 
+#[path = "player.rs"]
+pub(crate) mod player;
+
 type Hwnd = *mut c_void;
 type Hdc = *mut c_void;
 
@@ -84,6 +87,7 @@ extern "system" {
     fn GetCursorPos(p: *mut [i32; 2]) -> i32;
     fn MonitorFromWindow(h: Hwnd, f: u32) -> *mut c_void;
     fn GetMonitorInfoW(m: *mut c_void, i: *mut [u32; 10]) -> i32;
+    fn SetWindowPos(h: Hwnd, after: Hwnd, x: i32, y: i32, w: i32, h2: i32, f: u32) -> i32;
 }
 #[link(name = "gdi32")]
 extern "system" {
@@ -517,6 +521,9 @@ extern "system" fn proc_(h: Hwnd, m: u32, wp: usize, lp: isize) -> isize {
                     ScrollWindowEx(h, 0, md.scroll - to, std::ptr::null(), std::ptr::null(), std::ptr::null_mut(),
                                    std::ptr::null_mut(), 0x1 | 0x2 | 0x4); // children, invalidate, erase
                     md.scroll = to;
+                    // the close button stays put: it scrolled with the other children, move it back
+                    let close = GetDlgItem(h, CLOSE + 1000);
+                    SetWindowPos(close, std::ptr::null_mut(), r[2] - 48 * md.scale / 96, 20 * md.scale / 96, 0, 0, 0x1 | 0x4 | 0x10);
                     InvalidateRect(h, std::ptr::null(), 0);
                 }
                 0
@@ -570,6 +577,7 @@ unsafe fn save(h: Hwnd, k: usize) {
     };
     crate::set_option(&format!("{}.{}", p.name, o.key), &v);
     (p.apply)(crate::enabled(p.name));
+    restart_prompt(&format!("Restart Discord to fully apply your {} settings.", p.name));
 }
 
 /// Opens the settings modal for plugin `i` (one at a time). Runs on Discord's UI thread (a click handler), with the
@@ -635,7 +643,7 @@ unsafe fn run(i: usize) {
     let face = w("Segoe UI");
     let font = |size: i32, weight: i32| CreateFontW(-px(size), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
     *std::ptr::addr_of_mut!(M) = Some(Modal {
-        plugin: i, scale, fonts: [font(20, 700), font(15, 600), font(14, 400), font(12, 400)], texts: vec![], fields: vec![],
+        plugin: i, scale, fonts: [font(18, 600), font(14, 500), font(14, 400), font(12, 400)], texts: vec![], fields: vec![],
         lines: vec![], scroll: 0, content: 0,
     });
     let md = modal();
@@ -645,14 +653,14 @@ unsafe fn run(i: usize) {
     let (pad, inner) = (px(24), width - px(48));
     let mut y = px(22);
     md.texts.push(([pad, y, width - px(60), y + px(28)], p.name.to_string(), 0, TEXT));
-    y += px(36);
+    y += px(32);
     let dh = measure(p.description, inner, md.fonts[2]);
     md.texts.push(([pad, y, pad + inner, y + dh], p.description.to_string(), 2, MUTED));
-    y += dh + px(18);
+    y += dh + px(16);
     md.lines.push(y);
-    y += px(18);
-    md.texts.push(([pad, y, pad + inner, y + px(26)], "Settings".into(), 0, TEXT));
-    y += px(36);
+    y += px(16);
+    md.texts.push(([pad, y, pad + inner, y + px(20)], "SETTINGS".into(), 3, MUTED));
+    y += px(28);
     if p.options.is_empty() {
         let t = "This plugin has no settings: turn it on or off with its switch.";
         md.texts.push(([pad, y, pad + inner, y + px(20)], t.into(), 2, MUTED));
@@ -663,12 +671,17 @@ unsafe fn run(i: usize) {
         let value = crate::option(&format!("{}.{}", p.name, o.key)).unwrap_or_default();
         let (title, desc) = o.label.split_once('\n').unwrap_or((o.label, ""));
         let text_w = if matches!(o.kind, Kind::Toggle(_)) { inner - px(70) } else { inner };
-        md.texts.push(([pad, y, pad + text_w, y + px(22)], title.into(), 1, TEXT));
-        let mut row_h = px(22);
+        // an action's button already carries its title
+        let is_action = matches!(o.kind, Kind::Action(_));
+        let mut row_h = 0;
+        if !is_action {
+            md.texts.push(([pad, y, pad + text_w, y + px(20)], title.into(), 1, TEXT));
+            row_h = px(20);
+        }
         if !desc.is_empty() {
             let h = measure(desc, text_w, md.fonts[3]);
-            md.texts.push(([pad, y + px(22), pad + text_w, y + px(22) + h], desc.into(), 3, MUTED));
-            row_h += h + px(4);
+            md.texts.push(([pad, y + row_h + px(2), pad + text_w, y + row_h + px(2) + h], desc.into(), 3, MUTED));
+            row_h += h + px(2);
         }
         let make = match o.kind {
             Kind::Toggle(default) => Make::Switch(if value.is_empty() { default } else { value == "1" }),
@@ -682,7 +695,7 @@ unsafe fn run(i: usize) {
         let rect = match make {
             Make::Switch(_) => {
                 let r = [pad + inner - px(46), y + (row_h - px(26)).max(0) / 2, px(46), px(26)];
-                y += row_h.max(px(26)) + px(22);
+                y += row_h.max(px(26)) + px(18);
                 r
             }
             Make::Button(label) => {
@@ -694,20 +707,27 @@ unsafe fn run(i: usize) {
                 GetTextExtentPoint32W(dc, t.as_ptr(), t.len() as i32 - 1, &mut size);
                 SelectObject(dc, old);
                 ReleaseDC(std::ptr::null_mut(), dc);
-                let r = [pad, y + row_h + px(8), (size[0] + px(32)).clamp(px(150), inner), px(36)];
-                y += row_h + px(8) + px(36) + px(22);
+                let gap = if row_h > 0 { px(8) } else { 0 };
+                let r = [pad, y + row_h + gap, (size[0] + px(32)).clamp(px(120), inner), px(34)];
+                y += row_h + gap + px(34) + px(18);
                 r
             }
             Make::Slider(..) => {
                 let r = [pad, y + row_h + px(4), inner, px(44)];
-                y += row_h + px(70);
+                y += row_h + px(64);
                 r
             }
-            Make::Edit(..) | Make::Combo(..) => {
+            Make::Edit(..) => {
                 let top = y + row_h + px(8);
                 md.fields.push([pad, top, pad + inner, top + px(40)]);
-                y = top + px(40) + px(22);
+                y = top + px(40) + px(18);
                 [pad + px(12), top + px(11), inner - px(24), px(20)]
+            }
+            Make::Combo(..) => {
+                // the dropdown draws its own box: no painted field behind it
+                let top = y + row_h + px(8);
+                y = top + px(32) + px(18);
+                [pad, top, inner, px(32)]
             }
         };
         controls.push((k, make, rect));
@@ -776,7 +796,7 @@ unsafe fn run(i: usize) {
             Make::Button(label) => child(&button_class, label, 0x0001_0000, r, id, md.fonts[1]),
             Make::Combo(items, value) => {
                 // CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP; the height includes the open list
-                let c = child(&w("COMBOBOX"), "", 0x3 | 0x0020_0000 | 0x0001_0000, [r[0] - px(10), r[1] - px(8), r[2] + px(20), px(240)],
+                let c = child(&w("COMBOBOX"), "", 0x3 | 0x0020_0000 | 0x0001_0000, [r[0], r[1], r[2], px(240)],
                               id, md.fonts[2]);
                 if DARK {
                     SetWindowTheme(c, w("DarkMode_CFD").as_ptr(), std::ptr::null());
@@ -1052,6 +1072,9 @@ pub fn toast(title: &str, text: &str) {
 // ---- restart banner: "Restart Discord to apply ..." with Restart and Later, at the top of Discord's window ----
 
 static BANNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// New text for an open banner (WM_BANNER_TEXT tells it to pick this up and repaint).
+static BANNER_TEXT: std::sync::Mutex<Option<Vec<u16>>> = std::sync::Mutex::new(None);
+const WM_BANNER_TEXT: u32 = 0x8051;
 
 thread_local! {
     static BANNER_STATE: std::cell::RefCell<Option<(Vec<u16>, *mut c_void, *mut c_void, i32, i32)>> = const { std::cell::RefCell::new(None) };
@@ -1101,6 +1124,13 @@ extern "system" fn banner_proc(h: Hwnd, m: u32, wp: usize, lp: isize) -> isize {
                 0
             }
             0x0014 => 1,
+            WM_BANNER_TEXT => {
+                if let Some(t) = BANNER_TEXT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    BANNER_STATE.with(|b| if let Some(s) = b.borrow_mut().as_mut() { s.0 = t });
+                    InvalidateRect(h, std::ptr::null(), 0);
+                }
+                0
+            }
             0x0200 | 0x0202 => {
                 let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
                 let mut r = [0i32; 4];
@@ -1136,9 +1166,12 @@ extern "system" fn banner_proc(h: Hwnd, m: u32, wp: usize, lp: isize) -> isize {
 /// banner replaces an open one.
 pub fn restart_prompt(text: &str) {
     let text = w(text);
-    let old = BANNER.swap(0, Ordering::SeqCst);
-    if old != 0 {
-        unsafe { PostMessageW(old as Hwnd, 0x0010, 0, 0) };
+    let open = BANNER.load(Ordering::SeqCst);
+    if open != 0 {
+        // already showing: just change its text, no new window (no flicker)
+        *BANNER_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = Some(text);
+        unsafe { PostMessageW(open as Hwnd, WM_BANNER_TEXT, 0, 0) };
+        return;
     }
     std::thread::spawn(move || unsafe {
         let owner = crate::dblclick::main_window();
@@ -1155,9 +1188,10 @@ pub fn restart_prompt(text: &str) {
         BANNER_STATE.with(|b| *b.borrow_mut() = Some((text, bold, font, scale, 0)));
         let class = w("PhoxisBanner");
         register(&class, banner_proc, 32512);
-        let wd = px(560).min(r[2] - r[0] - px(40));
+        let wd = px(620).min(r[2] - r[0] - px(40));
         let ht = px(52);
-        let (x, y) = (r[0] + (r[2] - r[0] - wd) / 2, r[1] + px(44));
+        // inside Discord's settings modal, just under its title row
+        let (x, y) = (r[0] + (r[2] - r[0] - wd) / 2, r[1] + (r[3] - r[1]) * 9 / 100);
         // WS_POPUP; WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE; owned by Discord's window, so it stays above it only
         let h = CreateWindowExW(0x80 | 0x0800_0000, class.as_ptr(), std::ptr::null(), 0x8000_0000, x, y, wd, ht, owner,
                                 std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());

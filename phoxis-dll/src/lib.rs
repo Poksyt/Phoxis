@@ -47,8 +47,9 @@ enum F {
     CallIdle, VolToPos, VolScale, VolClamp,
     SciRoute, MetricsRoute, Dsn1, Dsn2, SciEvent, TrustLink, DangerExt,
     NodeNew, NodeStyle, IconChild, NodeId,
+    PrivacyCapture, PrivacySeen, PrivacySet,
 }
-const F_COUNT: usize = F::NodeId as usize + 1;
+const F_COUNT: usize = F::PrivacySet as usize + 1;
 const GITHUB: &str = "https://github.com/Poksyt/Phoxis";
 const PAGE_PHOXIS: u8 = 22;
 const PAGE_BACKUP: u8 = 24;
@@ -383,6 +384,12 @@ const PLUGINS: &[Plugin] = &[
             opt("undeafenMessage", "Undeafen message\nOnly for yourself for now", Kind::Text("{{USER}} undeafened")),
             opt("playUndeafen", "Play undeafen example", Kind::Action(vcnarrator::example_undeafen)),
         ],
+    },
+    Plugin {
+        name: "MediaPlayer",
+        description: "Shows what's playing above your user panel with its controls: Cider, Spotify or any app Windows sees playing.",
+        apply: popup::player::apply,
+        options: popup::player::OPTIONS,
     },
     Plugin {
         name: "GameActivityToggle",
@@ -790,7 +797,7 @@ extern "C" fn on_switch(data: *const usize, checked: u8, _window: *mut c_void, _
         set_enabled(p.name, checked != 0);
         (p.apply)(checked != 0);
         // most plugins switch live, but some only take full effect in a fresh Discord (patched tables, cached UI)
-        popup::restart_prompt(&format!("Restart Discord to fully apply {} being turned {}.", p.name, if checked != 0 { "on" } else { "off" }));
+        popup::restart_prompt(&format!("Restart Discord to fully apply {} ({}).", p.name, if checked != 0 { "on" } else { "off" }));
     }
 }
 
@@ -845,11 +852,28 @@ extern "C" fn open_github(_: *mut c_void, _: *mut c_void) {
     shell_open(GITHUB);
 }
 
+/// Registers the render function that called `phoxis_page` keeps across calls (rbx, rbp, rdi, rsi, r12-r15), saved
+/// on entry: GameActivityToggle finds Discord's App through one of them.
+pub(crate) static mut CALLER_REGS: [usize; 8] = [0; 8];
+
 /// Called by the stub in Discord's settings page switch for the Phoxis pages; writes the page element to `out`.
+/// Saves the caller's preserved registers first (see CALLER_REGS), then runs `page_entry`.
 #[no_mangle]
-pub extern "C" fn phoxis_page(out: Out, page: u8, _window: *mut c_void, _cx: *mut c_void) -> Out {
+#[unsafe(naked)]
+pub extern "C" fn phoxis_page(_out: Out, _page: u8, _window: *mut c_void, _cx: *mut c_void) -> Out {
+    core::arch::naked_asm!(
+        "lea rax, [rip + {regs}]",
+        "mov [rax], rbx", "mov [rax + 8], rbp", "mov [rax + 16], rdi", "mov [rax + 24], rsi",
+        "mov [rax + 32], r12", "mov [rax + 40], r13", "mov [rax + 48], r14", "mov [rax + 56], r15",
+        "jmp {entry}",
+        regs = sym CALLER_REGS,
+        entry = sym page_entry,
+    )
+}
+
+extern "C" fn page_entry(out: Out, page: u8, _window: *mut c_void, cx: *mut c_void) -> Out {
     if page == gameactivity::PAGE_PANEL {
-        return gameactivity::panel_button(out); // the user panel's button row: `out` is the row, the new row is returned
+        return gameactivity::panel_button(out, cx); // the user panel's button row: `out` is the row, the new row is returned
     }
     draw_page(out, page);
     out
@@ -859,7 +883,7 @@ fn draw_page(out: Out, page: u8) {
     let mut ui = Ui(Vec::with_capacity(128));
     if page == PAGE_PHOXIS {
         let github = ui.button("phoxis-github", "GitHub", false, open_github);
-        let rows = vec![ui.row("Phoxis 0.2.0", "A client mod for Discord's new desktop app (Phoenix).", github)];
+        let rows = vec![ui.row(concat!("Phoxis ", env!("CARGO_PKG_VERSION")), "A client mod for Discord's new desktop app (Phoenix).", github)];
         ui.page(out, "Phoxis", "Turn plugins on and off on the Plugins page. Discord is a trademark of Discord Inc.; Phoxis is not affiliated with it.", rows);
     } else if page == PAGE_BACKUP {
         let import = ui.button("phoxis-import", "Import Settings", true, backup::import);
@@ -970,6 +994,7 @@ pub extern "system" fn DllMain(_: *mut c_void, reason: u32, _: *mut c_void) -> i
         redtext::install(at(F::LineShape));
         fakenitro::install(at(F::BodyCopyCall), at(F::BodyCopy));
         relationships::install(at(F::ReadySlot));
+        gameactivity::install();
         for p in PLUGINS {
             (p.apply)(enabled(p.name)); // off matters too: EmojiReplace writes the original tables back
         }

@@ -20,6 +20,7 @@ extern "system" {
     fn GetCursorPos(p: *mut [i32; 2]) -> i32;
     fn GetMessageTime() -> i32;
     fn GetWindowRect(hwnd: *mut c_void, r: *mut [i32; 4]) -> i32;
+    fn PostMessageW(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> i32;
 }
 
 const GWLP_WNDPROC: i32 = -4;
@@ -45,6 +46,29 @@ $mute = New-Object Windows.Automation.PropertyCondition([Windows.Automation.Auto
 while (($line = [Console]::In.ReadLine()) -ne $null) {
   try {
     $p = $line.Split(' ')
+    if ($p[0] -eq 'rect') {
+      # where the mic button is, for GameActivityToggle's button left of it
+      $m = [Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$p[1]).FindFirst('Descendants', $mute)
+      if ($m) { $r = $m.Current.BoundingRectangle; [Console]::Out.WriteLine("rect $([int]$r.X) $([int]$r.Y) $([int]$r.Width) $([int]$r.Height)"); [Console]::Out.Flush() }
+      continue
+    }
+    if ($p[0] -eq 'panel') {
+      # MediaPlayer's card goes above the user panel: where its account, settings and mute buttons are, and whether
+      # the panel is what is at the mute button (not covered by settings or a popup)
+      $w = [Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$p[1])
+      $ids = 'user-panel-account','user-panel-settings','user-panel-mute' | ForEach-Object {
+        $w.FindFirst('Descendants', (New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::AutomationIdProperty, $_))) }
+      if ($ids.Count -eq 3 -and $ids[0] -and $ids[1] -and $ids[2]) {
+        $a = $ids[0].Current.BoundingRectangle; $s = $ids[1].Current.BoundingRectangle; $m = $ids[2].Current.BoundingRectangle
+        $e = [Windows.Automation.AutomationElement]::FromPoint((New-Object Windows.Point(($m.X + $m.Width / 2), ($m.Y + $m.Height / 2))))
+        $vis = 0
+        for ($i = 0; $e -and $i -lt 6; $i++) { if ($e.Current.AutomationId -like 'user-panel*') { $vis = 1; break }; $e = $walk.GetParent($e) }
+        # Settings covers the panel without changing what UI Automation finds there
+        if ($w.FindFirst('Descendants', (New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::AutomationIdProperty, 'user-settings-close')))) { $vis = 0 }
+        [Console]::Out.WriteLine("panel $([int]$a.X) $([int]$a.Y) $([int]$a.Width) $([int]$a.Height) $([int]$s.X) $([int]$s.Y) $([int]$s.Width) $([int]$s.Height) $([int]$m.Y) $vis"); [Console]::Out.Flush()
+      } else { [Console]::Out.WriteLine('panel 0 0 0 0 0 0 0 0 0 0'); [Console]::Out.Flush() } # no panel (Settings is open)
+      continue
+    }
     if ($p[0] -eq 'gat') {
       # GameActivityToggle's button is the 32px left of the mic button (it has no accessibility node of its own)
       $m = [Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$p[1]).FindFirst('Descendants', $mute)
@@ -73,6 +97,11 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 }
 "#;
 
+/// Sends one command line to the UI Automation helper.
+pub fn ask(line: &str) {
+    let _ = helper().lock().map(|h| h.send(line.to_string()));
+}
+
 fn helper() -> &'static Mutex<Sender<String>> {
     static H: OnceLock<Mutex<Sender<String>>> = OnceLock::new();
     H.get_or_init(|| {
@@ -94,7 +123,18 @@ fn helper() -> &'static Mutex<Sender<String>> {
                     use std::io::BufRead;
                     for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
                         if line == "gat" {
-                            crate::gameactivity::toggle(std::ptr::null_mut(), std::ptr::null_mut());
+                            // Discord's own code must run on its UI thread: let the window procedure do it
+                            unsafe { PostMessageW(main_window(), crate::gameactivity::WM_TOGGLE, 0, 0) };
+                        } else if let Some(r) = line.strip_prefix("panel ") {
+                            let v: Vec<i32> = r.split(' ').filter_map(|x| x.parse().ok()).collect();
+                            if let [ax, ay, aw, ah, sx, sy, sw, sh, my, vis] = v[..] {
+                                crate::popup::player::set_panel([ax, ay, aw, ah], [sx, sy, sw, sh], my, vis == 1);
+                            }
+                        } else if let Some(r) = line.strip_prefix("rect ") {
+                            let v: Vec<i32> = r.split(' ').filter_map(|x| x.parse().ok()).collect();
+                            if let [x, y, w, h] = v[..] {
+                                crate::gameactivity::set_mute_rect([x, y, w, h]);
+                            }
                         }
                     }
                 });
@@ -113,10 +153,17 @@ extern "system" fn wndproc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> i
     if crate::filterbar::key(msg, w) {
         return 0;
     }
+    if msg == crate::gameactivity::WM_TOGGLE {
+        crate::gameactivity::toggle(std::ptr::null_mut(), std::ptr::null_mut());
+        return 0;
+    }
+    if matches!(msg, 0x0200 | 0x0201 | 0x0202) && crate::gameactivity::on_mouse(hwnd, msg) {
+        crate::gameactivity::toggle(std::ptr::null_mut(), std::ptr::null_mut());
+    }
     if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK {
         let mut pos = [0i32; 2];
         unsafe { GetCursorPos(&mut pos) };
-        if msg == WM_LBUTTONDOWN && crate::enabled("GameActivityToggle") {
+        if msg == WM_LBUTTONDOWN && crate::enabled("GameActivityToggle") && !crate::gameactivity::knows_place() {
             // the user panel is in the window's bottom left corner; only clicks there can hit the button
             let mut r = [0i32; 4];
             if unsafe { GetWindowRect(hwnd, &mut r) } != 0 && pos[1] > r[3] - 160 && pos[0] < r[0] + 700 {
@@ -135,7 +182,11 @@ extern "system" fn wndproc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> i
             *last = (now, pos);
         }
     }
-    unsafe { CallWindowProcW(*PREV.get().unwrap(), hwnd, msg, w, l) }
+    let r = unsafe { CallWindowProcW(*PREV.get().unwrap(), hwnd, msg, w, l) };
+    if matches!(msg, 0x0200 | 0x0020) {
+        crate::gameactivity::cursor(); // WM_MOUSEMOVE, WM_SETCURSOR
+    }
+    r
 }
 
 extern "system" fn find(hwnd: *mut c_void, out: isize) -> i32 {
