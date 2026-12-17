@@ -214,8 +214,10 @@ while ($true) {
   if ($read.Wait(1000)) {
     $cmd = $read.Result
     if ($null -eq $cmd) { break }
-    try { Run $cmd $st } catch {}
     $read = $stdin.ReadLineAsync()
+    # a volume drag sends many lines: run only the newest of those already waiting
+    while ($cmd -like 'vol *' -and $read.Wait(30)) { $next = $read.Result; if ($null -eq $next) { break }; $read = $stdin.ReadLineAsync(); if ($next -like 'vol *') { $cmd = $next } else { try { Run $cmd $st } catch {}; $cmd = $next } }
+    try { Run $cmd $st } catch {}
     Start-Sleep -Milliseconds 150   # let the app apply it before the next read
   }
 }

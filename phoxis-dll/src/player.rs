@@ -537,7 +537,12 @@ extern "system" fn card_proc(h: Hwnd, m: u32, wp: usize, lp: isize) -> isize {
                     let (part, q) = part_at(h, c, &n, x, y);
                     if c.drag.is_some() {
                         let (_, bq) = layout_bar(h, c, &n);
-                        c.drag = Some(bar_value(bq, x));
+                        let v = bar_value(bq, x);
+                        // volume follows the drag (seeking waits for the release)
+                        if c.volume && (v * 100.0).round() != (c.drag.unwrap_or(-1.0) * 100.0).round() {
+                            send(&format!("vol {}", (v * 100.0).round() as i32));
+                        }
+                        c.drag = Some(v);
                     } else {
                         c.hover = part;
                     }
