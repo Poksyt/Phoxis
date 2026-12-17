@@ -3,8 +3,6 @@
 //! was closed, or while the gateway was down). While running, gateway.rs feeds live changes through `live_*` so the file
 //! stays current and the same removal isn't reported twice. READY text is only parsed in memory, never logged.
 use std::collections::BTreeMap;
-use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::json;
@@ -149,16 +147,43 @@ pub fn on_ready(j: &str) {
     if !crate::enabled("RelationshipNotifier") {
         return;
     }
-    let new = parse(j);
+    let mut new = parse(j);
+    // Phoenix's READY lists only some servers; the rest arrive as INITIAL_GUILD events, before or just after it
+    if let Some(g) = &mut new.guilds {
+        for (id, name) in crate::gateway::known_guilds() {
+            g.insert(id, name);
+        }
+    }
     let count = |m: &Option<Map>| m.as_ref().map_or("none".to_string(), |m| m.len().to_string());
     crate::log(&format!("relationships: READY has friends {}, servers {}, group DMs {}", count(&new.friends), count(&new.guilds), count(&new.groups)));
     let old = std::fs::read_to_string(path()).map(|t| from_text(&t)).unwrap_or_default();
     let gone = removed(&old, &new);
     crate::log(&format!("relationships: {} removed while away", gone.len()));
-    notify_removed(&gone);
+    // Phoenix's READY lists only some servers; the rest arrive as INITIAL_GUILD events just after it (gateway.rs adds
+    // them back through live_guild). So servers missing from READY are reported only if still missing a little later.
+    let missing: Vec<(String, String)> = match (&old.guilds, &new.guilds) {
+        (Some(o), Some(n)) => o.iter().filter(|(id, _)| !n.contains_key(*id)).map(|(id, name)| (id.clone(), name.clone())).collect(),
+        _ => vec![],
+    };
+    notify_removed(&gone.into_iter().filter(|(kind, _)| *kind != "server").collect::<Vec<_>>());
     let new = merged(&old, new);
     save(&new);
     *current() = Some(new);
+    if !missing.is_empty() {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(30));
+            let still: Vec<(&'static str, String)> = {
+                let cur = current();
+                let known = cur.as_ref().and_then(|s| s.guilds.as_ref());
+                let seen = crate::gateway::known_guilds();
+                missing.into_iter()
+                    .filter(|(id, _)| known.map_or(false, |g| !g.contains_key(id)) && !seen.iter().any(|(s, _)| s == id))
+                    .map(|(_, name)| ("server", name)).collect()
+            };
+            crate::log(&format!("relationships: {} servers still missing after READY", still.len()));
+            notify_removed(&still);
+        });
+    }
 }
 
 // ---- live changes, from gateway.rs ----
@@ -197,32 +222,25 @@ pub fn group_title(c: &str) -> String {
 
 // ---- the READY hook ----
 
-type Decode = extern "C" fn(*mut c_void, *const u8, usize, *mut c_void) -> usize;
-static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
-
-extern "C" fn hook(out: *mut c_void, json: *const u8, len: usize, ctx: *mut c_void) -> usize {
-    let original: Decode = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Relaxed)) };
-    if !json.is_null() && len > 2 && len < (1 << 30) {
-        let text = unsafe { std::slice::from_raw_parts(json, len) };
-        // a panic must not unwind into Discord's code
-        let _ = std::panic::catch_unwind(|| {
-            let Ok(text) = std::str::from_utf8(text) else { return };
-            let text = text.trim_start();
-            let d = if text.starts_with('{') { json::object(text, "d").unwrap_or(text) } else { return };
-            crate::gateway::on_ready(d);
-        });
+/// Called by the installer's stub with each READY's JSON (the "d" object) before Discord applies it.
+extern "C" fn observe(json: *const u8, len: usize) {
+    if json.is_null() || len < 2 || len >= (1 << 30) {
+        return;
     }
-    original(out, json, len, ctx)
+    let text = unsafe { std::slice::from_raw_parts(json, len) };
+    // a panic must not unwind into Discord's code
+    let _ = std::panic::catch_unwind(|| {
+        let Ok(text) = std::str::from_utf8(text) else { return };
+        let text = text.trim_start();
+        if text.starts_with('{') {
+            crate::gateway::on_ready(json::object(text, "d").unwrap_or(text));
+        }
+    });
 }
 
-/// Hooks the READY decoder `decode(out, json, len, ctx)`; all READYs go through it.
-pub fn install(decode: usize) {
-    unsafe {
-        match crate::frames::inline_hook(decode, hook as Decode as usize) {
-            Some(t) => ORIGINAL.store(t, Ordering::Relaxed),
-            None => crate::log("relationships: READY decoder prologue changed; offline removals and your Nitro tier are not read"),
-        }
-    }
+/// Fills the stub's slot (an 8-byte function pointer in the .phoxis section) with `observe`.
+pub fn install(slot: usize) {
+    unsafe { crate::write_mem(slot, &(observe as extern "C" fn(*const u8, usize) as usize).to_le_bytes()) };
 }
 
 #[cfg(test)]

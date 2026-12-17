@@ -48,6 +48,8 @@ enum Act {
     Replace(String),
     /// show a deleted message as an edit to it, with this full message JSON
     DeleteAsUpdate(String),
+    /// put a deleted message back as a new one (your own: Discord has already taken it off the screen itself)
+    DeleteAsCreate(String),
 }
 
 type Handler = extern "C" fn(*mut u64, *mut c_void, *const Event, *mut c_void) -> *mut u64;
@@ -102,6 +104,12 @@ extern "C" fn wrapper<const E: usize>(out: *mut u64, state: *mut c_void, ev: *co
             (e2.name, e2.name_len) = ("MESSAGE_UPDATE".as_ptr(), 14);
             (e2.json, e2.json_len) = (j.as_ptr(), j.len());
             call(MESSAGE_UPDATE, &e2)
+        }
+        Act::DeleteAsCreate(j) => {
+            let mut e2 = unsafe { *ev };
+            (e2.name, e2.name_len) = ("MESSAGE_CREATE".as_ptr(), 14);
+            (e2.json, e2.json_len) = (j.as_ptr(), j.len());
+            call(MESSAGE_CREATE, &e2)
         }
     }
 }
@@ -231,7 +239,8 @@ fn message_logger(ev: usize, j: &str) -> Act {
             let text = json::str_field(&m.json, "content").unwrap_or_default();
             let red = text.lines().map(crate::redtext::mark).collect::<Vec<_>>().join("\n");
             let shown = with_history(&red, &m.history);
-            Act::DeleteAsUpdate(json::with_field(&m.json, "content", &json::quote(&shown)))
+            let j = json::with_field(&m.json, "content", &json::quote(&shown));
+            if m.author == me { Act::DeleteAsCreate(j) } else { Act::DeleteAsUpdate(j) }
         }
         MESSAGE_DELETE_BULK => if opt("logDeletes", true) { Act::Drop } else { Act::Pass },
         _ => Act::Pass,
@@ -267,7 +276,24 @@ struct World {
 fn world() -> std::sync::MutexGuard<'static, World> {
     static W: std::sync::OnceLock<Mutex<World>> = std::sync::OnceLock::new();
     // a panic elsewhere can't leave World in a state that matters here; keep going
-    W.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+    W.get_or_init(|| Mutex::new(World { me: stored_me(), ..Default::default() })).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Your user id before any event names it: Phoenix keeps each signed-in account's cache in
+/// %LOCALAPPDATA%\Discord-PhoenixData\store\<user id>; the most recently used one is you.
+fn stored_me() -> String {
+    let Some(base) = std::env::var_os("LOCALAPPDATA") else { return String::new() };
+    let dir = std::path::Path::new(&base).join("Discord-PhoenixData").join("store");
+    std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter(|e| e.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit()))
+        .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .unwrap_or_default()
+}
+
+/// Servers seen in INITIAL_GUILD / GUILD_CREATE so far: (id, name).
+pub fn known_guilds() -> Vec<(String, String)> {
+    world().guilds.iter().map(|(id, name)| (id.clone(), name.clone())).collect()
 }
 
 fn display_name(user: &str) -> Option<String> {

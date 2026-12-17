@@ -96,6 +96,7 @@ extern "system" {
     fn CreateFontW(h: i32, w: i32, e: i32, o: i32, weight: i32, i: u32, u: u32, s: u32, cs: u32, op: u32, cp: u32,
                    q: u32, pf: u32, face: *const u16) -> *mut c_void;
     fn GetPixel(dc: Hdc, x: i32, y: i32) -> u32;
+    fn GetTextExtentPoint32W(dc: Hdc, s: *const u16, n: i32, size: *mut [i32; 2]) -> i32;
     fn CreateCompatibleDC(dc: Hdc) -> Hdc;
     fn CreateCompatibleBitmap(dc: Hdc, w: i32, h: i32) -> *mut c_void;
     fn BitBlt(d: Hdc, x: i32, y: i32, w: i32, h: i32, s: Hdc, sx: i32, sy: i32, op: u32) -> i32;
@@ -556,7 +557,8 @@ unsafe fn save(h: Hwnd, k: usize) {
         }
         Kind::Toggle(_) => if GetWindowLongPtrW(c, -21) != 0 { "1" } else { "0" }.to_string(),
         Kind::Slider(..) => fmt_num(slider(c).value),
-        Kind::Choice(items) => {
+        Kind::Choice(_) | Kind::ChoiceFn(_) => {
+            let items = match o.kind { Kind::ChoiceFn(f) => f(), Kind::Choice(i) => i, _ => &[] };
             let n = SendMessageW(c, 0x0147, 0, 0); // CB_GETCURSEL
             items.get(n.max(0) as usize).map_or("", |x| x.1).to_string()
         }
@@ -674,6 +676,7 @@ unsafe fn run(i: usize) {
             Kind::Text(hint) => Make::Edit(hint, value, false),
             Kind::Number(hint) => Make::Edit(hint, value, true),
             Kind::Choice(items) => Make::Combo(items, value),
+            Kind::ChoiceFn(f) => Make::Combo(f(), value),
             Kind::Action(_) => Make::Button(title),
         };
         let rect = match make {
@@ -682,8 +685,16 @@ unsafe fn run(i: usize) {
                 y += row_h.max(px(26)) + px(22);
                 r
             }
-            Make::Button(_) => {
-                let r = [pad, y + row_h + px(8), px(150), px(36)];
+            Make::Button(label) => {
+                // as wide as its label (bold), at least 150
+                let dc = GetDC(std::ptr::null_mut());
+                let old = SelectObject(dc, md.fonts[1]);
+                let t = w(label);
+                let mut size = [0i32; 2];
+                GetTextExtentPoint32W(dc, t.as_ptr(), t.len() as i32 - 1, &mut size);
+                SelectObject(dc, old);
+                ReleaseDC(std::ptr::null_mut(), dc);
+                let r = [pad, y + row_h + px(8), (size[0] + px(32)).clamp(px(150), inner), px(36)];
                 y += row_h + px(8) + px(36) + px(22);
                 r
             }
@@ -922,4 +933,247 @@ fn px_at(_: [i32; 2], v: i32) -> i32 {
     let owner = crate::dblclick::main_window();
     let scale = if owner.is_null() { 96 } else { unsafe { GetDpiForWindow(owner) }.max(96) } as i32;
     v * scale / 96
+}
+
+// ---- toast: a small Discord-styled notice in the bottom right corner of Discord's window ----
+
+#[link(name = "user32")]
+extern "system" {
+    fn PostMessageW(h: Hwnd, m: u32, w: usize, l: isize) -> i32;
+}
+
+/// Toasts on screen, so new ones stack above the old.
+static TOASTS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+struct Toast {
+    title: Vec<u16>,
+    text: Vec<u16>,
+    bold: *mut c_void,
+    font: *mut c_void,
+    scale: i32,
+}
+
+thread_local! {
+    static TOAST: std::cell::RefCell<Option<Toast>> = const { std::cell::RefCell::new(None) };
+}
+
+extern "system" fn toast_proc(h: Hwnd, m: u32, wp: usize, lp: isize) -> isize {
+    unsafe {
+        match m {
+            0x000F => {
+                TOAST.with(|t| {
+                    let t = t.borrow();
+                    let Some(t) = t.as_ref() else { return };
+                    let px = |v: i32| v * t.scale / 96;
+                    buffered(h, |dc, r| {
+                        let g = Gfx::new(dc);
+                        g.round_rect(FIELD, Some(LINE), 0.5, 0.5, r[2] as f32 - 1.0, r[3] as f32 - 1.0, px(8) as f32);
+                        g.round_rect(BLURPLE, None, px(8) as f32, px(12) as f32, px(4) as f32, (r[3] - px(24)) as f32, px(2) as f32);
+                        SetBkMode(dc, 1);
+                        SelectObject(dc, t.bold);
+                        SetTextColor(dc, TEXT);
+                        let mut rr = [px(22), px(10), r[2] - px(12), px(32)];
+                        DrawTextW(dc, t.title.as_ptr(), -1, &mut rr, 0x20 | 0x8000); // single line, end ellipsis
+                        SelectObject(dc, t.font);
+                        SetTextColor(dc, MUTED);
+                        let mut rr = [px(22), px(32), r[2] - px(12), r[3] - px(8)];
+                        DrawTextW(dc, t.text.as_ptr(), -1, &mut rr, 0x10); // word wrap
+                    });
+                });
+                0
+            }
+            0x0014 => 1,
+            0x0202 => {
+                DestroyWindow(h); // a click dismisses it
+                0
+            }
+            0x0002 => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(h, m, wp, lp),
+        }
+    }
+}
+
+/// Shows a notice like Discord's in-app ones for 8 seconds (a click closes it sooner). Returns at once.
+pub fn toast(title: &str, text: &str) {
+    let (title, text) = (w(title), w(text));
+    std::thread::spawn(move || unsafe {
+        // notices found at startup (removals while Discord was closed) wait for Discord's window, then show in it
+        for _ in 0..30 {
+            if !crate::dblclick::main_window().is_null() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let owner = crate::dblclick::main_window();
+        let mut r = [0i32; 4];
+        if owner.is_null() || GetWindowRect(owner, &mut r) == 0 {
+            // no Discord window yet: the primary screen's bottom right
+            r = [0, 0, 1920, 1080];
+        }
+        let scale = if owner.is_null() { 96 } else { GetDpiForWindow(owner).max(96) } as i32;
+        let px = |v: i32| v * scale / 96;
+        theme_from(r[2] - px(20), r[3] - px(20));
+        let face = w("Segoe UI");
+        let bold = CreateFontW(-px(15), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let font = CreateFontW(-px(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        TOAST.with(|t| *t.borrow_mut() = Some(Toast { title, text, bold, font, scale }));
+        let class = w("PhoxisToast");
+        register(&class, toast_proc, 32649); // hand cursor: it can be clicked away
+        let (wd, ht) = (px(340), px(84));
+        let slot = TOASTS.fetch_add(1, Ordering::SeqCst);
+        let (x, y) = (r[2] - wd - px(20), r[3] - ht - px(20) - slot * (ht + px(10)));
+        // WS_POPUP; WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE
+        let h = CreateWindowExW(0x80 | 0x8 | 0x0800_0000, class.as_ptr(), std::ptr::null(), 0x8000_0000, x, y, wd, ht, owner,
+                                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        if !h.is_null() {
+            let round: u32 = 2;
+            DwmSetWindowAttribute(h, 33, &round as *const u32 as *const c_void, 4);
+            ShowWindow(h, 4); // SW_SHOWNOACTIVATE
+            let hh = h as usize;
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(8));
+                PostMessageW(hh as Hwnd, 0x0010, 0, 0); // WM_CLOSE (DefWindowProc destroys it)
+            });
+            let mut msg: Msg = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        TOASTS.fetch_sub(1, Ordering::SeqCst);
+        DeleteObject(bold);
+        DeleteObject(font);
+    });
+}
+
+// ---- restart banner: "Restart Discord to apply ..." with Restart and Later, at the top of Discord's window ----
+
+static BANNER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static BANNER_STATE: std::cell::RefCell<Option<(Vec<u16>, *mut c_void, *mut c_void, i32, i32)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// (Restart button, Later button) rectangles in a banner of client size `r`.
+fn banner_buttons(r: [i32; 4], scale: i32) -> ([i32; 4], [i32; 4]) {
+    let px = |v: i32| v * scale / 96;
+    let (bw, bh) = (px(84), px(32));
+    let top = (r[3] - bh) / 2;
+    let restart = [r[2] - px(12) - bw, top, r[2] - px(12), top + bh];
+    let later = [restart[0] - px(8) - bw, top, restart[0] - px(8), top + bh];
+    (restart, later)
+}
+
+extern "system" fn banner_proc(h: Hwnd, m: u32, wp: usize, lp: isize) -> isize {
+    unsafe {
+        match m {
+            0x000F => {
+                BANNER_STATE.with(|b| {
+                    let b = b.borrow();
+                    let Some((text, bold, font, scale, hover)) = b.as_ref() else { return };
+                    let px = |v: i32| v * scale / 96;
+                    buffered(h, |dc, r| {
+                        let (restart, later) = banner_buttons(r, *scale);
+                        let g = Gfx::new(dc);
+                        g.round_rect(FIELD, Some(LINE), 0.5, 0.5, r[2] as f32 - 1.0, r[3] as f32 - 1.0, px(8) as f32);
+                        let rect = |q: [i32; 4]| (q[0] as f32, q[1] as f32, (q[2] - q[0]) as f32, (q[3] - q[1]) as f32);
+                        let (x, y, w2, h2) = rect(later);
+                        g.round_rect(if *hover == 1 { LINE } else { FIELD }, Some(LINE), x, y, w2, h2, px(4) as f32);
+                        let (x, y, w2, h2) = rect(restart);
+                        g.round_rect(BLURPLE, None, x, y, w2, h2, px(4) as f32);
+                        drop(g);
+                        SetBkMode(dc, 1);
+                        SelectObject(dc, *font);
+                        SetTextColor(dc, TEXT);
+                        let mut tr = [px(16), 0, later[0] - px(12), r[3]];
+                        DrawTextW(dc, text.as_ptr(), -1, &mut tr, 0x4 | 0x20 | 0x8000); // centred vertically, one line, ellipsis
+                        SelectObject(dc, *bold);
+                        let mut lr = later;
+                        DrawTextW(dc, w("Later").as_ptr(), -1, &mut lr, 0x1 | 0x4 | 0x20);
+                        SetTextColor(dc, 0x00ff_ffff);
+                        let mut rr = restart;
+                        DrawTextW(dc, w("Restart").as_ptr(), -1, &mut rr, 0x1 | 0x4 | 0x20);
+                    });
+                });
+                0
+            }
+            0x0014 => 1,
+            0x0200 | 0x0202 => {
+                let (x, y) = ((lp & 0xffff) as i16 as i32, (lp >> 16) as i16 as i32);
+                let mut r = [0i32; 4];
+                GetClientRect(h, &mut r);
+                let scale = BANNER_STATE.with(|b| b.borrow().as_ref().map_or(96, |s| s.3));
+                let (restart, later) = banner_buttons(r, scale);
+                let inside = |q: [i32; 4]| x >= q[0] && x < q[2] && y >= q[1] && y < q[3];
+                if m == 0x0202 {
+                    if inside(restart) {
+                        crate::restart_discord();
+                    } else if inside(later) {
+                        DestroyWindow(h);
+                    }
+                } else {
+                    let hover = if inside(later) { 1 } else if inside(restart) { 2 } else { 0 };
+                    let changed = BANNER_STATE.with(|b| b.borrow_mut().as_mut().map_or(false, |s| std::mem::replace(&mut s.4, hover) != hover));
+                    if changed {
+                        InvalidateRect(h, std::ptr::null(), 0);
+                    }
+                }
+                0
+            }
+            0x0002 => {
+                PostQuitMessage(0);
+                0
+            }
+            _ => DefWindowProcW(h, m, wp, lp),
+        }
+    }
+}
+
+/// Asks to restart Discord: a banner across the top of Discord's window until Restart or Later is clicked. A newer
+/// banner replaces an open one.
+pub fn restart_prompt(text: &str) {
+    let text = w(text);
+    let old = BANNER.swap(0, Ordering::SeqCst);
+    if old != 0 {
+        unsafe { PostMessageW(old as Hwnd, 0x0010, 0, 0) };
+    }
+    std::thread::spawn(move || unsafe {
+        let owner = crate::dblclick::main_window();
+        let mut r = [0i32; 4];
+        if owner.is_null() || GetWindowRect(owner, &mut r) == 0 {
+            return;
+        }
+        let scale = GetDpiForWindow(owner).max(96) as i32;
+        let px = |v: i32| v * scale / 96;
+        theme_from(r[0] + px(400), r[1] + px(60));
+        let face = w("Segoe UI");
+        let bold = CreateFontW(-px(14), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        let font = CreateFontW(-px(15), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, face.as_ptr());
+        BANNER_STATE.with(|b| *b.borrow_mut() = Some((text, bold, font, scale, 0)));
+        let class = w("PhoxisBanner");
+        register(&class, banner_proc, 32512);
+        let wd = px(560).min(r[2] - r[0] - px(40));
+        let ht = px(52);
+        let (x, y) = (r[0] + (r[2] - r[0] - wd) / 2, r[1] + px(44));
+        // WS_POPUP; WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE; owned by Discord's window, so it stays above it only
+        let h = CreateWindowExW(0x80 | 0x0800_0000, class.as_ptr(), std::ptr::null(), 0x8000_0000, x, y, wd, ht, owner,
+                                std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
+        if !h.is_null() {
+            BANNER.store(h as usize, Ordering::SeqCst);
+            let round: u32 = 2;
+            DwmSetWindowAttribute(h, 33, &round as *const u32 as *const c_void, 4);
+            ShowWindow(h, 4); // SW_SHOWNOACTIVATE
+            let mut msg: Msg = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = BANNER.compare_exchange(h as usize, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
+        DeleteObject(bold);
+        DeleteObject(font);
+    });
 }

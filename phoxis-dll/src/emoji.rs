@@ -31,20 +31,45 @@ pub fn apply(on: bool) {
         }
     }
     std::thread::spawn(move || swap_sheets(on));
+    // Discord downloads a picker sheet when its category is first shown: keep turning new ones Apple
+    static WATCH: std::sync::Once = std::sync::Once::new();
+    WATCH.call_once(|| {
+        std::thread::spawn(|| loop {
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            if crate::enabled("EmojiReplace") {
+                swap_sheets(true);
+            }
+        });
+    });
 }
 
-/// Copies the matching picker sheets over the ones in Discord's media cache.
+/// Puts the Apple (or Twemoji) picker sheets into Discord's media cache. The installer keeps both as
+/// %APPDATA%\Phoxis\backup\<install>\media(-apple)\<sha256(url)>.png; a cache file is named sha256(url)-..., and is
+/// Discord's LDHTTP1 header followed by the PNG, so only the PNG after the header is swapped.
 fn swap_sheets(on: bool) {
     let exe = std::env::current_exe().unwrap_or_default();
     let Some(install) = exe.parent().and_then(Path::parent) else { return };
-    let flavour = install.file_name().unwrap_or_default();
-    let backup = crate::home().join("backup").join(flavour).join(if on { "media-apple" } else { "media" });
+    let flavour = install.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let backup = crate::home().join("backup").join(&flavour).join(if on { "media-apple" } else { "media" });
     let Ok(sheets) = std::fs::read_dir(&backup) else { return };
+    let sheets: Vec<(String, PathBuf)> = sheets.flatten()
+        .filter_map(|e| Some((e.file_name().to_string_lossy().strip_suffix(".png")?.to_string(), e.path())))
+        .collect();
     let mut cache = vec![];
+    let data = std::env::var_os("LOCALAPPDATA").map(|l| Path::new(&l).join(format!("{flavour}-PhoenixData")).join("media"));
+    if let Some(d) = data {
+        walk(&d, &mut cache);
+    }
     walk(&install.join("phoenix").join("media"), &mut cache);
-    for sheet in sheets.flatten() {
-        if let Some(target) = cache.iter().find(|p| p.file_name() == Some(&sheet.file_name())) {
-            let _ = std::fs::copy(sheet.path(), target);
+    for path in cache {
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let Some((_, png)) = sheets.iter().find(|(h, _)| name.len() >= 64 && name[..64] == **h) else { continue };
+        let (Ok(raw), Ok(png)) = (std::fs::read(&path), std::fs::read(png)) else { continue };
+        let Some(at) = raw.windows(8).position(|w| w == b"\x89PNG\r\n\x1a\n") else { continue };
+        if raw[at..] != png[..] {
+            let mut out = raw[..at].to_vec();
+            out.extend_from_slice(&png);
+            let _ = std::fs::write(&path, out);
         }
     }
 }

@@ -19,6 +19,7 @@ extern "system" {
     fn GetDoubleClickTime() -> u32;
     fn GetCursorPos(p: *mut [i32; 2]) -> i32;
     fn GetMessageTime() -> i32;
+    fn GetWindowRect(hwnd: *mut c_void, r: *mut [i32; 4]) -> i32;
 }
 
 const GWLP_WNDPROC: i32 = -4;
@@ -35,21 +36,38 @@ pub fn main_window() -> *mut c_void {
 static LAST: Mutex<(i32, [i32; 2])> = Mutex::new((0, [0, 0]));
 
 const HELPER: &str = r#"
-Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes
+Add-Type -AssemblyName UIAutomationClient,UIAutomationTypes,WindowsBase
+$walk = [Windows.Automation.TreeWalker]::ControlViewWalker
 $names = @('Reply','Vastaa') + ($env:PHOXIS_REPLY -split ',' | Where-Object { $_ })
 $edits = @('Edit','Muokkaa') + ($env:PHOXIS_EDIT_LABEL -split ',' | Where-Object { $_ })
 $button = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)
+$mute = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::AutomationIdProperty,'user-panel-mute')
 while (($line = [Console]::In.ReadLine()) -ne $null) {
   try {
     $p = $line.Split(' ')
+    if ($p[0] -eq 'gat') {
+      # GameActivityToggle's button is the 32px left of the mic button (it has no accessibility node of its own)
+      $m = [Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$p[1]).FindFirst('Descendants', $mute)
+      if ($m) {
+        $r = $m.Current.BoundingRectangle; $x = [double]$p[2]; $y = [double]$p[3]
+        if ($x -ge $r.X - $r.Width -and $x -lt $r.X -and $y -ge $r.Y -and $y -lt $r.Y + $r.Height) { [Console]::Out.WriteLine('gat'); [Console]::Out.Flush() }
+      }
+      continue
+    }
+    # only a double-click on a message's text counts (not channels, names, embeds or empty space): the point must be
+    # inside a 'message-content-<id>' element, whose parent is the message row 'chat-messages-<channel>-<id>'
+    $e = [Windows.Automation.AutomationElement]::FromPoint((New-Object Windows.Point([double]$p[1], [double]$p[2])))
+    while ($e -and -not $e.Current.AutomationId.StartsWith('message-content-')) { $e = $walk.GetParent($e) }
+    if (-not $e) { continue }
+    $row = $walk.GetParent($e)
+    $top = if ($row) { $row.Current.BoundingRectangle.Y } else { $e.Current.BoundingRectangle.Y }
     $w = [Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$p[0])
     $all = $w.FindAll('Descendants', $button)
-    # a message's toolbar sits at its top: take the nearest Reply/Edit at or above the click. Your own messages only
-    # expose Edit there, so with editOwn off fall back to Reply of the same toolbar row if any.
-    $y = [double]$p[2]
+    # the hovered message's toolbar floats just above its row. Your own messages only expose Edit there, so with
+    # editOwn off fall back to Reply of the same toolbar if any.
     $want = if ($p[3] -eq '1') { $names + $edits } else { $names }
-    $r = $all | Where-Object { ($want -contains $_.Current.Name) -and $_.Current.BoundingRectangle.Y -le $y + 14 } |
-      Sort-Object { -$_.Current.BoundingRectangle.Y }, { if ($edits -contains $_.Current.Name) { 0 } else { 1 } } | Select-Object -First 1
+    $r = $all | Where-Object { ($want -contains $_.Current.Name) -and [math]::Abs($_.Current.BoundingRectangle.Y - $top) -le 48 } |
+      Sort-Object { [math]::Abs($_.Current.BoundingRectangle.Y - $top) }, { if ($edits -contains $_.Current.Name) { 0 } else { 1 } } | Select-Object -First 1
     if ($r) { $r.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke() }
   } catch {}
 }
@@ -66,10 +84,21 @@ fn helper() -> &'static Mutex<Sender<String>> {
                 .env("PHOXIS_REPLY", crate::option("DoubleClickToReply.label").unwrap_or_default())
                 .env("PHOXIS_EDIT_LABEL", crate::option("DoubleClickToReply.editLabel").unwrap_or_default())
                 .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
                 .creation_flags(0x0800_0000)
                 .spawn();
             let Ok(mut child) = child else { return };
             let mut stdin = child.stdin.take().unwrap();
+            if let Some(out) = child.stdout.take() {
+                std::thread::spawn(move || {
+                    use std::io::BufRead;
+                    for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                        if line == "gat" {
+                            crate::gameactivity::toggle(std::ptr::null_mut(), std::ptr::null_mut());
+                        }
+                    }
+                });
+            }
             for line in rx {
                 if writeln!(stdin, "{line}").is_err() {
                     break;
@@ -87,6 +116,13 @@ extern "system" fn wndproc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> i
     if msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK {
         let mut pos = [0i32; 2];
         unsafe { GetCursorPos(&mut pos) };
+        if msg == WM_LBUTTONDOWN && crate::enabled("GameActivityToggle") {
+            // the user panel is in the window's bottom left corner; only clicks there can hit the button
+            let mut r = [0i32; 4];
+            if unsafe { GetWindowRect(hwnd, &mut r) } != 0 && pos[1] > r[3] - 160 && pos[0] < r[0] + 700 {
+                let _ = helper().lock().map(|h| h.send(format!("gat {} {} {}", hwnd as isize, pos[0], pos[1])));
+            }
+        }
         let now = unsafe { GetMessageTime() };
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let quick = now.wrapping_sub(last.0) as u32 <= unsafe { GetDoubleClickTime() };

@@ -1,5 +1,5 @@
 """Install, repair and uninstall Phoxis on Discord Phoenix installs."""
-import glob, os, shutil, subprocess, time
+import ctypes, glob, os, shutil, subprocess, sys, time
 from types import SimpleNamespace
 
 from phoxis import pe
@@ -33,7 +33,11 @@ def is_patched(path):
 
 def _ctx(inst, log):
     base = os.path.join(HOME, 'backup', inst.name)
-    return SimpleNamespace(log=log, cache=os.path.join(HOME, 'cache'), media=os.path.join(inst.root, 'phoenix', 'media'),
+    # Phoenix 2.0.101652+ keeps its data in %LOCALAPPDATA%\<flavour>-PhoenixData; older builds in <install>\phoenix
+    media = os.path.join(os.environ['LOCALAPPDATA'], inst.name + '-PhoenixData', 'media')
+    if not os.path.isdir(media):
+        media = os.path.join(inst.root, 'phoenix', 'media')
+    return SimpleNamespace(log=log, cache=os.path.join(HOME, 'cache'), media=media,
                            media_backup=os.path.join(base, 'media'), exe_backup=os.path.join(base, inst.version, 'Discord.exe'))
 
 
@@ -58,7 +62,15 @@ def _close_discord(inst, log):
 
 
 def _start_discord(inst):
-    subprocess.Popen([os.path.join(inst.root, 'Discord.exe')], cwd=inst.root, creationflags=subprocess.DETACHED_PROCESS)
+    # the one-file installer runs from a temp folder (sys._MEIPASS) that it points the DLL search path and environment
+    # at; Discord must not inherit those, or it loads DLLs from there and the folder can't be removed on exit
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('_PYI', '_MEI'))}
+    temp = getattr(sys, '_MEIPASS', None)
+    if temp:
+        env['PATH'] = os.pathsep.join(p for p in env.get('PATH', '').split(os.pathsep) if not p.startswith(temp))
+        ctypes.windll.kernel32.SetDllDirectoryW(None)
+    subprocess.Popen([os.path.join(inst.root, 'Discord.exe')], cwd=inst.root, env=env, close_fds=True,
+                     creationflags=subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP)
 
 
 def install(inst, log=print):

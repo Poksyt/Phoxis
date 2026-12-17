@@ -2,8 +2,11 @@
 //! It switches `GameActivityToggle.hidden`; while that is on, frames.rs removes detected games (activity type 0)
 //! from the presence frames Phoenix sends, so nobody sees what you play. Custom status stays.
 //!
-//! The installer redirects the `row.child(deafen_button)` call in the user panel's render function to a stub that
-//! runs `phoxis_page(row, PAGE_PANEL)`; `panel_button` adds one more child to that row.
+//! The installer redirects the `row.child(mic_group)` call in the user panel's render function to a stub that runs
+//! `phoxis_page(row, PAGE_PANEL)`; `panel_button` adds a mana node (Discord's own UI tree) with the icon to that row.
+//! A click on a mana node is turned into a message for the user panel's update function, and the panel accepts only its
+//! own message type; so the node has no click handler. dblclick.rs sees the click instead: it is in the 32px left of
+//! the mic button (found through UI Automation by its id, `user-panel-mute`).
 use std::ffi::c_void;
 
 use crate::{at, F};
@@ -22,39 +25,53 @@ pub fn hides_games() -> bool {
     crate::enabled("GameActivityToggle") && hidden()
 }
 
-extern "C" fn toggle(_window: *mut c_void, _app: *mut c_void) {
+pub extern "C" fn toggle(_window: *mut c_void, _app: *mut c_void) {
     let now = !hidden();
     crate::set_option(KEY, if now { "1" } else { "0" });
     crate::log(&format!("GameActivityToggle: game activity hidden = {now}"));
+    crate::filterbar::poke(); // redraw, so the icon changes
 }
 
-/// Adds the button to `row`, the user panel's button row (a Discord div, as the stub passes it).
-/// Returns the row to continue with: Discord's `row.child(el)` consumes the row and returns it (moved, in 2.0.101652).
+/// Discord's icon leaf for mana nodes, as the mic/deafen chevrons use it.
+#[repr(C)]
+struct IconLeaf {
+    kind: u32, // 6: a sized icon
+    size: f32,
+    zero: [u8; 16],
+    id: u16,
+    one: u16,
+}
+
 pub fn panel_button(row: *mut u8) -> *mut u8 {
-    // shortcut: no panel button on 2.0.101652+: its row holds Rc-boxed leyline nodes, and `child` there is compiled for
-    // the mute group's type, so passing a GPUI element corrupts the heap; needs that node type's own builder.
-    if row.is_null() || !crate::enabled("GameActivityToggle") || true {
+    if row.is_null() || !crate::enabled("GameActivityToggle") {
         return row;
     }
-    type Out = *mut u8;
     let off = hidden();
-    let mut ui = crate::Ui(Vec::with_capacity(8));
-    let id = "phoxis-game-activity";
-    // the label is the accessible name; it says what a click does
-    let label = ui.text(if off { "Enable Game Activity" } else { "Disable Game Activity" });
-    let b = ui.buf();
-    let el = ui.buf();
     unsafe {
-        let button: extern "C" fn(Out, *const u8, usize, Out) = std::mem::transmute(at(F::Button));
-        button(b, id.as_ptr(), id.len(), label);
-        *b.add(0x32c) = if off { 3 } else { 8 }; // variant: CriticalSecondary (red) when off, IconOnly when on
-        *(b.add(0x312) as *mut u16) = crate::icon(ICON_GAME_CONTROLLER);
-        *b.add(0x314) = 1; // icon only
-        crate::on_click_of(b, toggle);
-        // Button -> AnyElement (the first call of Discord's `div.child(button)`), then the user panel's own `row.child(el)`
-        let button_el: extern "C" fn(Out, Out, usize) = std::mem::transmute(at(F::ButtonEl));
-        button_el(el, b, at(F::Loc1));
-        let child: extern "C" fn(*mut u8, Out) -> *mut u8 = std::mem::transmute(at(F::PanelChild));
-        child(row, el)
+        let new: extern "C" fn() -> usize = std::mem::transmute(at(F::NodeNew));
+        let id: extern "C" fn(usize, *const u8, usize) -> usize = std::mem::transmute(at(F::NodeId));
+        let style: extern "C" fn(*mut usize) -> *mut u8 = std::mem::transmute(at(F::NodeStyle));
+        let icon_child: extern "C" fn(usize, *const IconLeaf) -> usize = std::mem::transmute(at(F::IconChild));
+        let child: extern "C" fn(*mut u8, usize) -> *mut u8 = std::mem::transmute(at(F::PanelChild));
+
+        let name = "phoxis-game-activity";
+        let mut node = id(new(), name.as_ptr(), name.len());
+        let st = style(&mut node);
+        for o in [0x1e8, 0x1f0] {
+            *(st.add(o) as *mut u64) = crate::px(32.0);
+        }
+        for k in 0..4 {
+            *(st.add(0x130 + 8 * k) as *mut u64) = crate::px(4.0);
+        }
+        *st.add(0x279) = 4; // align_items: Center
+        *st.add(0x27c) = 4; // justify_content: Center
+        *(st.add(0x218) as *mut u64) = crate::px(6.0); // margin-top (the row centres the margin box): level with the mic
+        if off {
+            *(st.add(0x88) as *mut u32) = 1; // text color: Some(red)
+            *(st.add(0x8c) as *mut [f32; 4]) = [0.0, 0.8, 0.6, 1.0];
+        }
+        let leaf = IconLeaf { kind: 6, size: 20.0, zero: [0; 16], id: crate::icon(ICON_GAME_CONTROLLER), one: 1 };
+        node = icon_child(node, &leaf);
+        child(row, node)
     }
 }

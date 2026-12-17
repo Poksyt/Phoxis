@@ -52,6 +52,8 @@ fn copy<const N: usize>(dst: &mut [u16; N], s: &str) {
 
 pub fn show(title: &str, text: &str) {
     crate::log(&format!("notify: {title}: {text}"));
+    // in Discord, like Vencord's notices; Windows' own balloon below too, for when Discord is minimised
+    crate::popup::toast(title, text);
     let (title, text) = (title.to_string(), text.to_string());
     std::thread::spawn(move || unsafe {
         let class: Vec<u16> = "STATIC\0".encode_utf16().collect();

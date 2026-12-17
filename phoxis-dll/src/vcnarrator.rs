@@ -28,6 +28,16 @@ impl Kind {
             Kind::Undeafen => "undeafenMessage",
         }
     }
+    /// Its on/off switch: mute and unmute share one, as do deafen and undeafen.
+    fn switch(self) -> &'static str {
+        match self {
+            Kind::Join => "announceJoins",
+            Kind::Leave => "announceLeaves",
+            Kind::Move => "announceMoves",
+            Kind::Mute | Kind::Unmute => "announceMutes",
+            Kind::Deafen | Kind::Undeafen => "announceDeafens",
+        }
+    }
     fn default(self) -> &'static str {
         match self {
             Kind::Join => "{{USER}} joined",
@@ -112,6 +122,13 @@ pub fn format(tpl: &str, w: &Who, latin_only: bool) -> String {
     out.trim().to_string()
 }
 
+/// Live events only: the "Play example" buttons speak even when their announcement is switched off.
+fn announce(k: Kind, w: &Who) {
+    if crate::option(&format!("VcNarrator.{}", k.switch())).as_deref() != Some("0") {
+        say(k, w);
+    }
+}
+
 fn say(k: Kind, w: &Who) {
     let tpl = template(k);
     if tpl.is_empty() {
@@ -122,6 +139,26 @@ fn say(k: Kind, w: &Who) {
     if !text.is_empty() {
         speak(&text);
     }
+}
+
+/// The installed Windows voices as (name, name), "Windows default" first; read once, through PowerShell.
+pub fn voices() -> &'static [(&'static str, &'static str)] {
+    static V: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
+    V.get_or_init(|| {
+        use std::os::windows::process::CommandExt;
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command",
+                   "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name }"])
+            .creation_flags(0x0800_0000)
+            .output();
+        let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        std::iter::once(("Windows default", ""))
+            .chain(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| {
+                let l: &'static str = Box::leak(l.to_string().into_boxed_str());
+                (l, l)
+            }))
+            .collect()
+    })
 }
 
 /// SAPI's rate is -10..10 (about 1/3x to 3x, exponential); Vencord's is a multiplier, 0.1..10.
@@ -204,7 +241,7 @@ pub fn on_voice(j: &str, user: &str, me: &str, before: Option<&str>, channel: Op
                 let (c, _) = name_of(channel, &s).unwrap_or_default();
                 drop(s);
                 let w = who(j, fallback, is_me, &c);
-                say(k, &Who { user: &w.0, display: &w.1, nick: &w.2, channel: &c });
+                announce(k, &Who { user: &w.0, display: &w.1, nick: &w.2, channel: &c });
                 return;
             }
         }
@@ -224,7 +261,7 @@ pub fn on_voice(j: &str, user: &str, me: &str, before: Option<&str>, channel: Op
     let (c, _) = name_of(if kind == Kind::Leave { before } else { channel }, &s).unwrap_or_default();
     drop(s);
     let w = who(j, fallback, is_me, &c);
-    say(kind, &Who { user: &w.0, display: &w.1, nick: &w.2, channel: &c });
+    announce(kind, &Who { user: &w.0, display: &w.1, nick: &w.2, channel: &c });
 }
 
 /// (username, display name, nickname); your own is blank unless sayOwnName is on.

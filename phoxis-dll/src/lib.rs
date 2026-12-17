@@ -43,11 +43,12 @@ enum F {
     Button, OnClick, Row, RowDiv, AnyEl, Pair, Loc1, Loc2, Loc3, TypingRoute, FrameEncode, Alloc, AfkTimeout, TypingNames, LineShape, BodyCopyCall, BodyCopy,
     ItemsCenter, TextCol, Grow1, Grow2, Children, SwitchNew, SwitchOnClick, SwitchEl, ChildButton, ChildEl, StyleOf,
     ButtonEl, PanelChild,
-    ReadyDecode, StreamAllowed, StreamPresets, PremiumCaps,
+    ReadySlot, StreamAllowed, StreamPresets, PremiumCaps,
     CallIdle, VolToPos, VolScale, VolClamp,
     SciRoute, MetricsRoute, Dsn1, Dsn2, SciEvent, TrustLink, DangerExt,
+    NodeNew, NodeStyle, IconChild, NodeId,
 }
-const F_COUNT: usize = F::DangerExt as usize + 1;
+const F_COUNT: usize = F::NodeId as usize + 1;
 const GITHUB: &str = "https://github.com/Poksyt/Phoxis";
 const PAGE_PHOXIS: u8 = 22;
 const PAGE_BACKUP: u8 = 24;
@@ -275,6 +276,8 @@ pub(crate) enum Kind {
     Toggle(bool),
     /// a dropdown of (shown label, stored value)
     Choice(&'static [(&'static str, &'static str)]),
+    /// a dropdown whose items are found when the settings open (e.g. what is installed)
+    ChoiceFn(fn() -> &'static [(&'static str, &'static str)]),
     /// a slider: min, max, step (it sticks to the markers), default
     Slider(f32, f32, f32, f32),
     /// a button that runs this
@@ -341,7 +344,9 @@ const PLUGINS: &[Plugin] = &[
     Plugin {
         name: "RelationshipNotifier",
         description: "Notifies you when a friend removes you, or you are removed from a server or group DM (also while Discord was closed).",
-        apply: no_op, options: &[],
+        apply: no_op, options: &[
+            opt("test", "Test notification\nShows what a removal notice looks like", Kind::Action(test_notice)),
+        ],
     },
     Plugin {
         name: "TypingTweaks",
@@ -353,11 +358,16 @@ const PLUGINS: &[Plugin] = &[
         description: "Reads out who joins, leaves or moves in your voice channel, and your own mute and deafen.",
         apply: no_op,
         options: &[
-            opt("voice", "Voice\nPart of an installed Windows voice name, e.g. Zira or David. Empty = Windows default", Kind::Text("e.g. Microsoft Zira")),
+            opt("voice", "Voice\nOne of the voices installed in Windows", Kind::ChoiceFn(vcnarrator::voices)),
             opt("volume", "Volume\nNarrator volume", Kind::Slider(0.0, 1.0, 0.05, 1.0)),
             opt("rate", "Rate\nNarrator speed, 1 is normal", Kind::Slider(0.1, 10.0, 0.1, 1.0)),
             opt("sayOwnName", "Say own name\nSay your own name when it's you", Kind::Toggle(false)),
             opt("latinOnly", "Latin only\nStrip non latin characters from names before saying them", Kind::Toggle(false)),
+            opt("announceJoins", "Announce joins", Kind::Toggle(true)),
+            opt("announceLeaves", "Announce leaves", Kind::Toggle(true)),
+            opt("announceMoves", "Announce moves", Kind::Toggle(true)),
+            opt("announceMutes", "Announce mute and unmute\nYours, for now", Kind::Toggle(true)),
+            opt("announceDeafens", "Announce deafen and undeafen\nYours, for now", Kind::Toggle(true)),
             opt("joinMessage", "Join message\nPlaceholders: {{USER}}, {{DISPLAY_NAME}}, {{NICKNAME}}, {{CHANNEL}}. Empty = say nothing", Kind::Text("{{USER}} joined")),
             opt("playJoin", "Play join example", Kind::Action(vcnarrator::example_join)),
             opt("leaveMessage", "Leave message", Kind::Text("{{USER}} left")),
@@ -456,7 +466,7 @@ pub(crate) fn idle_minutes() -> Option<u64> {
 }
 
 /// Option<Length> holding pixels.
-fn px(v: f32) -> u64 {
+pub(crate) fn px(v: f32) -> u64 {
     (v.to_bits() as u64) << 32
 }
 
@@ -497,6 +507,11 @@ extern "C" fn on_button(h: *const Handler, _event: *mut c_void, window: *mut c_v
 /// +0x2c0 (box) and +0x2c8 (vtable). Discord's own on_click is generic, so its closure layout changes between builds.
 /// The button must be fresh from Button::new (no closure yet to drop).
 pub(crate) unsafe fn on_click_of(button: *mut u8, h: Handler) {
+    click_at(button.add(0x2c0), h)
+}
+
+/// Stores `h` as an Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)> in a (box, vtable) slot pair that holds none yet.
+pub(crate) unsafe fn click_at(slot: *mut u8, h: Handler) {
     let alloc: extern "C" fn(usize, usize) -> *mut usize = std::mem::transmute(alloc_fn());
     let rc = alloc(0x18, 8); // strong, weak, handler
     if rc.is_null() {
@@ -505,8 +520,12 @@ pub(crate) unsafe fn on_click_of(button: *mut u8, h: Handler) {
     *rc = 1;
     *rc.add(1) = 1;
     *rc.add(2) = h as usize;
-    *(button.add(0x2c0) as *mut *mut usize) = rc;
-    *(button.add(0x2c8) as *mut *const ClickVtable) = &CLICK_VTABLE;
+    *(slot as *mut *mut usize) = rc;
+    *(slot.add(8) as *mut *const ClickVtable) = &CLICK_VTABLE;
+}
+
+fn test_notice() {
+    notify::show("Friend removed", "Example is no longer on your friends list.");
 }
 
 /// For plugins that only check `enabled()` where they act (gateway hooks).
@@ -770,7 +789,51 @@ extern "C" fn on_switch(data: *const usize, checked: u8, _window: *mut c_void, _
     if let Some(p) = PLUGINS.get(unsafe { *data }) {
         set_enabled(p.name, checked != 0);
         (p.apply)(checked != 0);
+        // most plugins switch live, but some only take full effect in a fresh Discord (patched tables, cached UI)
+        popup::restart_prompt(&format!("Restart Discord to fully apply {} being turned {}.", p.name, if checked != 0 { "on" } else { "off" }));
     }
+}
+
+/// Closes Discord and starts it again once it has exited. Discord's child processes end with it (they are in its job),
+/// so the waiting relauncher is created through WMI, outside that job. It also clears Phoenix's boot-state, so a quick
+/// restart is not counted as a failed start (repeated ones make Discord fall back to its older client).
+pub(crate) fn restart_discord() {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned();
+    let flavour = std::path::Path::new(&exe).parent().and_then(|p| p.parent()).and_then(|p| p.file_name())
+        .map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let q = |s: &str| format!("'{}'", s.replace('\'', "''")); // a PowerShell string literal
+    let inner = format!(
+        "Wait-Process -Id {} -ErrorAction SilentlyContinue; \
+         Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA {}) -Recurse -Force -ErrorAction SilentlyContinue; \
+         Start-Process -FilePath {} -WorkingDirectory {}",
+        std::process::id(), q(&format!("{flavour}-PhoenixData\\boot-state")), q(&exe),
+        q(&std::path::Path::new(&exe).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()));
+    let utf16: Vec<u8> = inner.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let line = format!("powershell -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}", base64(&utf16));
+    let ok = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command",
+               "$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $env:PHOXIS_CMD }; exit $r.ReturnValue"])
+        .env("PHOXIS_CMD", line)
+        .creation_flags(0x0800_0000)
+        .status()
+        .map_or(false, |s| s.success());
+    if ok {
+        std::process::exit(0);
+    }
+    log("restart: could not start the relauncher");
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for k in 0..4 {
+            out.push(if k <= c.len() { T[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
 }
 
 pub(crate) fn shell_open(target: &str) {
@@ -906,7 +969,7 @@ pub extern "system" fn DllMain(_: *mut c_void, reason: u32, _: *mut c_void) -> i
         dblclick::start();
         redtext::install(at(F::LineShape));
         fakenitro::install(at(F::BodyCopyCall), at(F::BodyCopy));
-        relationships::install(at(F::ReadyDecode));
+        relationships::install(at(F::ReadySlot));
         for p in PLUGINS {
             (p.apply)(enabled(p.name)); // off matters too: EmojiReplace writes the original tables back
         }
@@ -916,6 +979,13 @@ pub extern "system" fn DllMain(_: *mut c_void, reason: u32, _: *mut c_void) -> i
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn base64_encodes() {
+        assert_eq!(super::base64(b"Man"), "TWFu");
+        assert_eq!(super::base64(b"Ma"), "TWE=");
+        assert_eq!(super::base64(b"M"), "TQ==");
+    }
+
     #[test]
     fn settings_round_trip() {
         let mut m = std::collections::BTreeMap::new();

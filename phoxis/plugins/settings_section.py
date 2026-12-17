@@ -30,9 +30,10 @@ FN_ORDER = ['plain', 'div', 'style1', 'style2', 'style3', 'spacing', 'spacing2',
             'typing_route', 'frame_encode', 'alloc', 'afk_timeout', 'typing_names', 'line_shape', 'body_copy_call', 'body_copy',
             'items_center', 'text_col', 'grow1', 'grow2', 'children', 'switch_new', 'switch_on_click', 'switch_el',
             'child_button', 'child_el', 'style_of', 'button_el', 'panel_child',
-            'ready_decode', 'stream_allowed', 'stream_presets', 'premium_caps',
+            'ready_slot', 'stream_allowed', 'stream_presets', 'premium_caps',
             'call_idle', 'vol_to_pos', 'vol_scale', 'vol_clamp',
-            'sci_route', 'metrics_route', 'dsn1', 'dsn2', 'sci_event', 'trust_link', 'danger_ext']  # must match `enum F` in phoxis-dll/src/lib.rs
+            'sci_route', 'metrics_route', 'dsn1', 'dsn2', 'sci_event', 'trust_link', 'danger_ext',
+            'node_new', 'node_style', 'icon_child', 'node_id']  # must match `enum F` in phoxis-dll/src/lib.rs
 # after the function table: u32 count, then (u32 event index, u32 slot rva); must match `enum Ev` in phoxis-dll
 GATEWAY_EVENTS = ['READY', 'MESSAGE_DELETE', 'MESSAGE_DELETE_BULK', 'RELATIONSHIP_REMOVE', 'GUILD_DELETE', 'VOICE_STATE_UPDATE',
                   'MESSAGE_CREATE', 'MESSAGE_UPDATE', 'INITIAL_GUILD', 'GUILD_CREATE', 'RELATIONSHIP_ADD',
@@ -133,17 +134,26 @@ def _unsupported(what):
     return RuntimeError(f'{what} not found: this Discord version is not supported yet')
 
 
-def _ready_decoder(exe):
-    """The serde decoder for READY, `decode(out, json ptr, json len, ctx)`: the one function every READY goes through.
-    Three functions name "READY didn't decode"; the decoder is the one with the plain
-    `push rbp; push rsi; push rdi; sub rsp, imm32; lea rbp, [rsp+imm32]` prologue."""
-    refs = _code_refs(exe, _str_rva(exe, b"READY didn't decode", 'READY decode text'))
-    prologue = re.compile(rb'\x55\x56\x57\x48\x81\xec....\x48\x8d\xac\x24....', re.S)
-    found = {f for f in (_function(exe, pe.off_to_rva(exe, r))[0] for r in refs)
-             if prologue.match(bytes(exe[pe.rva_to_off(exe, f):pe.rva_to_off(exe, f) + 18]))}
-    if len(found) != 1:
-        raise _unsupported('READY decoder')
-    return found.pop()
+def _ready_apply(exe):
+    """READY's apply step, `apply(rcx, rdx, json ptr r8, json len r9)`: every READY's JSON (the "d" object) goes
+    through it. It names "READY's apply panicked in a guard..."; returns (its rva, rel32 offsets of its call sites)."""
+    m = re.search(rb"READY's apply panicked in a guard", exe)
+    if not m:
+        raise _unsupported('READY apply text')
+    fns = {_function(exe, pe.off_to_rva(exe, r))[0] for r in _code_refs(exe, pe.off_to_rva(exe, m.start()))}
+    if len(fns) != 1:
+        raise _unsupported('READY apply')
+    f = fns.pop()
+    sites = []
+    for c in _direct_callers(exe, f):
+        b0, b1 = (pe.rva_to_off(exe, x) for x in _function(exe, c))
+        for k in re.finditer(rb'\xe8(....)', exe[b0:b1], re.S):
+            at = b0 + k.start(1)
+            if pe.off_to_rva(exe, at) + 4 + struct.unpack('<i', k.group(1))[0] == f:
+                sites.append(at)
+    if not sites:
+        raise _unsupported('READY apply call')
+    return f, sites
 
 
 def _stream_quality(exe):
@@ -169,7 +179,7 @@ def _stream_quality(exe):
 def _premium_caps(exe):
     """PremiumCapabilities::new(out, tier, ..) (what your Nitro tier unlocks: client themes, app icons, upload size).
     Its sibling for_tier looks the same but keeps the tier in r12d, not r15d. phoxis.dll patches the `mov r15d, edx`."""
-    m = _one(exe, rb'\x55\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x53\x48\x81\xec\xb8\x00\x00\x00\x48\x8d\xac\x24\x80\x00\x00\x00'
+    m = _one(exe, rb'\x55\x41\x57\x41\x56\x41\x55\x41\x54\x56\x57\x53\x48\x81\xec\xb8\x00\x00\x00\x48\x8d\xac\$\x80\x00\x00\x00'
              rb'\x48\xc7\x45\x30\xfe\xff\xff\xff\x44\x88\x4d\x2e\x4d\x89\xc6\x41\x89\xd7', 'premium capabilities')
     return pe.off_to_rva(exe, m.start())
 
@@ -366,8 +376,8 @@ def trust(exe):
     if len(readers) != 1:
         raise _unsupported('dangerous file extensions')
     f['danger_ext'] = readers.pop()
-    # link confirm: in the open-link function (owns MALFORMED_LINK_BODY), `call trusted_domain; test al,al; jne open;
-    # call trusted_protocol; test al,al; je confirm`. Skipping that last je opens every link directly.
+    # link confirm: in the open-link function (owns MALFORMED_LINK_BODY), `call check; test al,al; jne confirm;
+    # call trusted; test al,al; je open`, falling through to the confirm modal. AlwaysTrust turns that je into a jmp.
     sites = set()
     for m in re.finditer(rb'MALFORMED_LINK_BODY', exe):
         for r in _code_refs(exe, pe.off_to_rva(exe, m.start())):
@@ -500,6 +510,40 @@ def _panel_child_site(exe):
     m = sites[0]  # the first pair call is the mic group: our button goes in front of it
     at = b0 + m.start(2)
     return at, pe.off_to_rva(exe, at + 4) + struct.unpack('<i', exe[at:at + 4])[0]
+
+
+def _panel_parts(exe):
+    """The mana node API GameActivityToggle builds its user panel button with (see gameactivity.rs):
+    node_new() -> Rc<Node>; node_id(node, str, len) -> node; node_style(&node) -> &mut StyleRefinement;
+    icon_child(node, &icon) -> node.
+    The mic/deafen pair builder ends its chevron with `new node; ...; icon {6, size, .., id, 1}; icon_child(node, &icon)`."""
+    import capstone
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    ids = _str_rva(exe, b'user-panel-deafenuser-panel-deafen-options', 'user panel deafen button')
+    pair = {_function(exe, pe.off_to_rva(exe, r))[0] for r in _code_refs(exe, ids)}.pop()
+    b0, b1 = _function(exe, pair)
+    o = pe.rva_to_off(exe, b0)
+    body = list(md.disasm(bytes(exe[o:o + b1 - b0]), b0))
+    calls = [(k, int(i.op_str, 16)) for k, i in enumerate(body) if i.mnemonic == 'call' and i.op_str.startswith('0x')]
+    icon = [k for k, i in enumerate(body) if i.mnemonic == 'mov' and i.op_str == 'word ptr [rdx + 0x1a], 1']
+    if not icon:
+        raise _unsupported('user panel chevron icon')
+    after = [t for k, t in calls if k > icon[0]]
+    before = [t for k, t in calls if k < icon[0]]
+    f = {'icon_child': after[0], 'node_new': before[-4]}
+    m = re.search(rb'\x56\x48\x83\xec\x20\xe8(....)\x48\x89\xc6\x48\x8b\x40\x68\x48\x85\xc0', exe, re.S)
+    if not m:
+        raise _unsupported('node style')
+    f['node_style'] = pe.off_to_rva(exe, m.start())
+    # node.id(str, len): element id (needed for clicks): SharedString::from, then node_data(..)[0..0x20] = Some(id)
+    sig = ('554881ec80000000488dac248000000048c745f8feffffff48894de8488d4da8e8 ???????? 90488b45b8488945d80f1045a8'
+           '0f1145c848c745c000000000c645f701488d4de8e8 ???????? 90488945e0833802')
+    pat = b'....'.join(re.escape(bytes.fromhex(x)) for x in sig.split(' ???????? '))
+    ids = [pe.off_to_rva(exe, m.start()) for m in re.finditer(pat, exe, re.S)]
+    if not ids:  # the same function is compiled into more than one crate; any copy does
+        raise _unsupported('node id')
+    f['node_id'] = ids[0]
+    return f
 
 
 def _memcpys(exe, beg, end):
@@ -670,7 +714,8 @@ def _add_phoxis_section(exe, plain):
     f['alloc'] = _alloc(exe, f['on_click'])
     table, load, exit_ = _page_switch(exe)
     panel_site, f['panel_child'] = _panel_child_site(exe)
-    f['ready_decode'] = _ready_decoder(exe)
+    f.update(_panel_parts(exe))
+    ready_apply, ready_calls = _ready_apply(exe)
     f['stream_allowed'], f['stream_presets'] = _stream_quality(exe)
     f['premium_caps'] = _premium_caps(exe)
     f.update(_voice_sites(exe))
@@ -679,7 +724,7 @@ def _add_phoxis_section(exe, plain):
              sci_event=nt['sci_event'], trust_link=tr['trust_link'], danger_ext=tr['danger_ext'])
 
     va = pe.next_va(exe)
-    f['vol_scale'] = 0  # set below
+    f['vol_scale'] = f['ready_slot'] = 0  # set below
     data = bytearray(b'PHOXIS01' + struct.pack('<I', len(FN_ORDER)) + struct.pack(f'<{len(FN_ORDER)}I', *(f[k] for k in FN_ORDER)))
     slots = _gateway_slots(exe)
     data += struct.pack('<I', len(slots)) + b''.join(struct.pack('<II', i, slot) for i, slot in slots)
@@ -703,6 +748,21 @@ def _add_phoxis_section(exe, plain):
     pcode += b'\xe9' + struct.pack('<i', f['panel_child'] - (panel_stub + len(pcode) + 5))        # jmp panel_child
     data += pcode
     data += bytes(-len(data) % 8)
+    # RelationshipNotifier: READY's apply call goes through a stub that first hands the JSON (r8, r9) to the function
+    # phoxis.dll writes into ready_slot (nothing while it is 0), keeping every argument register as it was.
+    f['ready_slot'] = va + len(data)
+    struct.pack_into('<I', data, 12 + 4 * FN_ORDER.index('ready_slot'), f['ready_slot'])
+    data += bytes(8)
+    ready_stub = va + len(data)
+    rc = bytearray(b'\x48\x83\x3d') + struct.pack('<i', f['ready_slot'] - (ready_stub + 8)) + b'\x00'  # cmp qword [slot], 0
+    rc += b'\x74\x20'                                                    # je done
+    rc += b'\x51\x52\x41\x50\x41\x51\x48\x83\xec\x28'                # push rcx, rdx, r8, r9; sub rsp, 0x28
+    rc += b'\x4c\x89\xc1\x4c\x89\xca'                                    # mov rcx, r8; mov rdx, r9
+    rc += b'\xff\x15' + struct.pack('<i', f['ready_slot'] - (ready_stub + len(rc) + 6))  # call [slot]
+    rc += b'\x48\x83\xc4\x28\x41\x59\x41\x58\x5a\x59'                # add rsp, 0x28; pop r9, r8, rdx, rcx
+    assert len(rc) == 10 + 0x20
+    rc += b'\xe9' + struct.pack('<i', ready_apply - (ready_stub + len(rc) + 5))  # done: jmp apply
+    data += rc + bytes(-len(rc) % 8)
     # VolumeBooster: the volume curves read their 6.0 from here instead (phoxis writes 20*log10(2*multiplier) into it)
     f['vol_scale'] = va + len(data)
     struct.pack_into('<I', data, 12 + 4 * FN_ORDER.index('vol_scale'), f['vol_scale'])
@@ -710,6 +770,8 @@ def _add_phoxis_section(exe, plain):
     assert pe.add_section(exe, SECTION, bytes(data), 0xE0000060) == va  # code + data, read/write/execute
     pe.set_import_dir(exe, imports_va, imports_size)
     _rel32(exe, panel_site, panel_stub)
+    for site in ready_calls:
+        _rel32(exe, site, ready_stub)
     for key, slot in (('vol_scale_sites', 0), ('pos_max_d', 8), ('pos_max_f', 16), ('vol_max_f', 20)):
         for site in f[key]:
             struct.pack_into('<i', exe, pe.rva_to_off(exe, site), f['vol_scale'] + slot - (site + 4))

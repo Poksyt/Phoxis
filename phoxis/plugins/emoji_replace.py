@@ -124,14 +124,37 @@ def patch_exe(exe, ctx):
     return exe
 
 
-def _sheet_files(exe, ctx):
-    urls = set(re.findall(rb'https://cdn\.discordapp\.com/assets/content/[0-9a-f]{64}\.png(?=spritesheet)', exe))
-    hashes = {hashlib.sha256(u).hexdigest() for u in urls}
-    return [os.path.join(r, f) for r, _, fs in os.walk(ctx.media) for f in fs if f[:64] in hashes]
+def _sheet_urls(exe):
+    """The picker's sprite sheet URLs; Discord caches each under sha256(url) when a category is first shown."""
+    return sorted(set(re.findall(rb'https://cdn\.discordapp\.com/assets/content/[0-9a-f]{64}\.png(?=spritesheet)', exe)))
+
+
+def _cached(media):
+    """{sha256(url): [cache file paths]} for every file in Discord's media cache."""
+    out = {}
+    for r, _, fs in os.walk(media):
+        for f in fs:
+            out.setdefault(f[:64], []).append(os.path.join(r, f))
+    return out
+
+
+def _png_at(raw):
+    """Offset of the PNG in a cache file (after Discord's LDHTTP1 header), or -1."""
+    return raw.find(b'\x89PNG\r\n\x1a\n')
+
+
+def _write_body(path, png):
+    """Keeps the cache file's header and swaps its PNG body."""
+    raw = open(path, 'rb').read()
+    at = _png_at(raw)
+    if at >= 0:
+        open(path, 'wb').write(raw[:at] + png)
 
 
 def patch_media(exe, ctx):
-    """Redraw the picker's cached sprite sheets. Each 80px cell is matched to a Twemoji image to learn its emoji."""
+    """Redraws all of the picker's sprite sheets with Apple emoji (each 80px cell is matched to a Twemoji image to learn
+    its emoji). Both versions are kept as backup/<install>/media(-apple)/<sha256(url)>.png; phoxis.dll swaps them into
+    Discord's cache, also for sheets Discord downloads later."""
     apple, twitter = _assets(ctx)
     keys = [k for k in twitter if k in apple]
     F = 32
@@ -142,45 +165,56 @@ def patch_media(exe, ctx):
 
     tw = np.stack([feat(twitter[k]) for k in keys])
     tw_sq = (tw ** 2).sum(1)
-    files = _sheet_files(exe, ctx)
+    cached = _cached(ctx.media)
     os.makedirs(ctx.media_backup, exist_ok=True)
-    for path in files:
-        orig = os.path.join(ctx.media_backup, os.path.basename(path))
-        raw = open(orig if os.path.exists(orig) else path, 'rb').read()  # always start from the Twemoji sheet
-        body = raw.find(b'\x89PNG\r\n\x1a\n')
-        sheet = Image.open(io.BytesIO(raw[body:])).convert('RGBA')
+    os.makedirs(ctx.media_backup + '-apple', exist_ok=True)
+    total = 0
+    for url in _sheet_urls(exe):
+        h = hashlib.sha256(url).hexdigest()
+        orig = os.path.join(ctx.media_backup, h + '.png')
+        if os.path.exists(orig):
+            png = open(orig, 'rb').read()  # always start from the Twemoji sheet
+        elif h in cached and _png_at(open(cached[h][0], 'rb').read()) >= 0:
+            raw = open(cached[h][0], 'rb').read()
+            png = raw[_png_at(raw):]
+        else:
+            try:
+                req = urllib.request.Request(url.decode(), headers={'User-Agent': 'Mozilla/5.0'})
+                png = urllib.request.urlopen(req, timeout=30).read()
+            except OSError as e:
+                ctx.log(f'{NAME}: could not download a picker sheet ({e}); run Repair later')
+                continue
+        if not os.path.exists(orig):
+            open(orig, 'wb').write(png)
+        sheet = Image.open(io.BytesIO(png)).convert('RGBA')
         boxes = [(x, y, x + 80, y + 80) for y in range(0, sheet.height - 79, 80) for x in range(0, sheet.width - 79, 80)]
         boxes = [b for b in boxes if sheet.crop(b).getbbox()]
+        if not boxes:
+            continue
         q = np.stack([feat(sheet.crop(b)) for b in boxes])
         dist = tw_sq[None, :] - 2 * q @ tw.T
         best = dist.argmin(1)
         err = (dist[np.arange(len(q)), best] + (q ** 2).sum(1)) / q.shape[1]
-        done = 0
         for box, b, e in zip(boxes, best, err):
             if e > 100:  # no confident match (mean squared error; wrong matches score 300+): keep the Twemoji cell
                 continue
             sheet.paste(apple[keys[b]].resize((80, 80), Image.LANCZOS), box[:2])
-            done += 1
-        if not os.path.exists(orig):
-            open(orig, 'wb').write(raw)
+            total += 1
         out = io.BytesIO()
         sheet.save(out, 'PNG', optimize=True)
-        open(path, 'wb').write(raw[:body] + out.getvalue())
-        os.makedirs(ctx.media_backup + '-apple', exist_ok=True)  # phoxis.dll copies these back when EmojiReplace is on
-        open(os.path.join(ctx.media_backup + '-apple', os.path.basename(path)), 'wb').write(raw[:body] + out.getvalue())
-        ctx.log(f'{NAME}: redrew {done}/{len(boxes)} picker emoji')
-    if not files:
-        ctx.log(f'{NAME}: picker not cached yet, open the emoji picker once and run Repair')
+        open(os.path.join(ctx.media_backup + '-apple', h + '.png'), 'wb').write(out.getvalue())
+        for path in cached.get(h, []):
+            _write_body(path, out.getvalue())
+    ctx.log(f'{NAME}: redrew {total} picker emoji')
 
 
 def restore_media(ctx):
+    if os.path.isdir(ctx.media_backup):
+        cached = _cached(ctx.media)
+        for f in os.listdir(ctx.media_backup):
+            if f.endswith('.png'):
+                png = open(os.path.join(ctx.media_backup, f), 'rb').read()
+                for path in cached.get(f[:64], []):
+                    _write_body(path, png)
     shutil.rmtree(ctx.media_backup + '-apple', ignore_errors=True)
-    if not os.path.isdir(ctx.media_backup):
-        return
-    for f in os.listdir(ctx.media_backup):
-        for r, _, fs in os.walk(ctx.media):
-            if f in fs:
-                os.replace(os.path.join(ctx.media_backup, f), os.path.join(r, f))
-                break
-        else:  # Discord dropped that cache entry meanwhile
-            os.remove(os.path.join(ctx.media_backup, f))
+    shutil.rmtree(ctx.media_backup, ignore_errors=True)
