@@ -52,13 +52,39 @@ pub fn poke() {
     if main.is_null() {
         return;
     }
-    let mut p = *AT.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        ScreenToClient(main, &mut p);
-        for (dx, dy) in [(0, 0), (0, -60), (0, 0), (0, -60)] {
-            PostMessageW(main, 0x0200, 0, (((p[1] + dy) as isize & 0xffff) << 16) | ((p[0] + dx) as isize & 0xffff));
+    let p = *AT.lock().unwrap_or_else(|e| e.into_inner());
+    poke_between(p, [p[0], p[1] - 60]);
+}
+
+/// Makes Discord redraw: its idea of the mouse goes on `on` (an element with a hover look), off to `off`, back, and
+/// then to where the mouse really is (screen points), so the hover changes and Discord's last mouse position is right.
+/// The held buttons go along, so a drag in progress isn't cut short.
+pub fn poke_between(on: [i32; 2], off: [i32; 2]) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(k: i32) -> i16;
+    }
+    let main = crate::dblclick::main_window();
+    if main.is_null() {
+        return;
+    }
+    let mut real = [0i32; 2];
+    unsafe { GetCursorPos(&mut real) };
+    let buttons = if unsafe { GetAsyncKeyState(1) } < 0 { 1 } else { 0 }; // MK_LBUTTON
+    for mut p in [on, off, on, real] {
+        unsafe {
+            ScreenToClient(main, &mut p);
+            PostMessageW(main, 0x0200, buttons, ((p[1] as isize & 0xffff) << 16) | (p[0] as isize & 0xffff));
         }
     }
+}
+
+/// `poke` from where the mouse is now (after a click on any Phoxis button).
+pub fn poke_here() {
+    let mut p = [0i32; 2];
+    unsafe { GetCursorPos(&mut p) };
+    *AT.lock().unwrap_or_else(|e| e.into_inner()) = p;
+    poke();
 }
 
 /// The dropdown's click handler: Discord-style menu of the three filters under the button.
@@ -120,8 +146,12 @@ pub fn key(msg: u32, wp: usize) -> bool {
                 0x1b => {
                     q.clear();
                     ACTIVE.store(false, Ordering::Relaxed);
+                    crate::native::SWALLOW_UP.store(true, Ordering::Relaxed); // its key-up would close Settings
                 }
-                0x0d => ACTIVE.store(false, Ordering::Relaxed),
+                0x0d => {
+                    ACTIVE.store(false, Ordering::Relaxed);
+                    crate::native::SWALLOW_UP.store(true, Ordering::Relaxed);
+                }
                 c if c >= 0x20 => q.extend(char::from_u32(c as u32)),
                 _ => {}
             }
@@ -130,7 +160,18 @@ pub fn key(msg: u32, wp: usize) -> bool {
             poke();
             true
         }
-        0x0100 | 0x0101 | 0x0104 | 0x0105 => true, // key down/up: the WM_CHAR above is enough; Escape must not close settings
+        0x0100 if matches!(wp, 0x1b | 0x0d) => {
+            // Escape clears, Enter ends: as key-downs, before Discord's loop closes Settings on Escape
+            if wp == 0x1b {
+                QUERY.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            }
+            ACTIVE.store(false, Ordering::Relaxed);
+            crate::native::SWALLOW_UP.store(true, Ordering::Relaxed);
+            poke();
+            true
+        }
+        0x0100 => false, // other keys go on: Windows makes the typed character (WM_CHAR) from them
+        0x0101 | 0x0104 | 0x0105 => true,
         _ => false,
     }
 }

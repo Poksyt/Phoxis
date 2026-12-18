@@ -11,7 +11,7 @@ in the "Staff Only" section, shown only with a staff flag. The plugin:
   calls phoxis_page(out, page, window, cx), which draws the page with Discord's own building blocks.
 The building blocks are found in Discord's Phoenix settings page, which uses all of them.
 """
-import re, struct
+import os, re, struct
 
 import capstone
 import numpy as np
@@ -23,6 +23,7 @@ DESCRIPTION = 'Adds Phoxis to Discord settings'
 BASE = 0x140000000
 PAGE_PHOXIS, PAGE_PLUGINS, PAGE_BACKUP = 22, 23, 24
 PAGE_PANEL_BUTTON = 200  # pseudo page: phoxis_page(row, 200) adds GameActivityToggle's button to the user panel
+PAGE_PANEL_HOST = 201  # pseudo page: phoxis_page(out, 201, host, card) adds MediaPlayer's card above the user panel
 SECTION = '.phoxis'
 DLL, DLL_ENTRY = 'phoxis.dll', 'phoxis_page'
 FN_ORDER = ['plain', 'div', 'style1', 'style2', 'style3', 'spacing', 'spacing2', 'gap', 'pad', 'heading', 'body',
@@ -34,11 +35,15 @@ FN_ORDER = ['plain', 'div', 'style1', 'style2', 'style3', 'spacing', 'spacing2',
             'call_idle', 'vol_to_pos', 'vol_scale', 'vol_clamp',
             'sci_route', 'metrics_route', 'dsn1', 'dsn2', 'sci_event', 'trust_link', 'danger_ext',
             'node_new', 'node_style', 'icon_child', 'node_id',
-            'privacy_capture', 'privacy_seen', 'privacy_set']  # must match `enum F` in phoxis-dll/src/lib.rs
+            'privacy_capture', 'privacy_seen', 'privacy_set', 'host_child', 'asset_slot', 'image_source', 'img', 'img_any',
+            'style_default', 'canvas_any', 'deferred_any', 'anchored', 'anchored_child', 'anchored_any',
+            'edit_text_call', 'edit_text']  # must match `enum F` in phoxis-dll/src/lib.rs
 # after the function table: u32 count, then (u32 event index, u32 slot rva); must match `enum Ev` in phoxis-dll
 GATEWAY_EVENTS = ['READY', 'MESSAGE_DELETE', 'MESSAGE_DELETE_BULK', 'RELATIONSHIP_REMOVE', 'GUILD_DELETE', 'VOICE_STATE_UPDATE',
                   'MESSAGE_CREATE', 'MESSAGE_UPDATE', 'INITIAL_GUILD', 'GUILD_CREATE', 'RELATIONSHIP_ADD',
                   'CHANNEL_CREATE', 'CHANNEL_DELETE', 'CHANNEL_RECIPIENT_REMOVE']
+# handled in other dispatch tables, far from the main ones: every {name, len, handler} entry anywhere gets hooked
+GATEWAY_EVENTS_ELSEWHERE = ['USER_SETTINGS_PROTO_UPDATE']
 
 
 def _one(exe, pattern, what):
@@ -49,7 +54,8 @@ def _one(exe, pattern, what):
 
 
 def _code_refs(exe, target_rva):
-    """File offsets of rip-relative `lea r64, [rip+disp]` instructions in .text that point at target_rva."""
+    """File offsets of rip-relative `lea r64, [rip+disp]` instructions in .text that point at target_rva (or at any
+    of them, given a list)."""
     text = next(s for s in pe.headers(exe)[2] if s[0].startswith(b'.text'))
     va, size, raw = text[2], text[1], text[4]
     b = np.frombuffer(exe, np.uint8, size, raw)
@@ -57,7 +63,7 @@ def _code_refs(exe, target_rva):
     d = (b[i + 3].astype(np.int64) | b[i + 4].astype(np.int64) << 8 | b[i + 5].astype(np.int64) << 16
          | b[i + 6].astype(np.int64) << 24)
     d = np.where(d >= 1 << 31, d - (1 << 32), d)
-    hits = i[i + va + 7 + d == target_rva]
+    hits = i[np.isin(i + va + 7 + d, target_rva)]
     return [int(h) + raw for h in hits]
 
 
@@ -128,6 +134,8 @@ def patch_exe(exe, ctx):
     _rel32(exe, c + 22, tail)
     _add_phoxis_section(exe, plain_str)
     ctx.log(f'{NAME}: added the Phoxis section to settings')
+    if MISSING:
+        ctx.log(f'{NAME}: not found in this Discord version, so off: ' + ', '.join(MISSING))
     return exe
 
 
@@ -561,6 +569,269 @@ def _panel_child_site(exe):
     return at, pe.off_to_rva(exe, at + 4) + struct.unpack('<i', exe[at:at + 4])[0]
 
 
+def _panel_host_site(exe):
+    """The user panel view puts its card into the 'user-panels-host' div with child(out, host, &card); the card is a
+    32-byte AnyElement moved there just before (movups xmm0/xmm1 from [rbp+x]/[rbp+x+0x10]; lea r8, [rbp+y]; ...).
+    Returns (file offset of that call's rel32, RVA of child)."""
+    import capstone
+    host = _str_rva(exe, b'user-panels-host', 'user panel host')
+    refs = _code_refs(exe, host)
+    if len(refs) != 1:
+        raise _unsupported('user panel host')
+    at = pe.off_to_rva(exe, refs[0])
+    o = refs[0]
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    body = list(md.disasm(bytes(exe[o:o + 0x800]), at))
+    for k, i in enumerate(body):
+        if i.mnemonic == 'movups' and i.op_str.startswith('xmm0, xmmword ptr [rbp') and k + 2 < len(body) \
+                and body[k + 1].op_str.startswith('xmm1, xmmword ptr [rbp') and body[k + 2].op_str.startswith('r8, [rbp'):
+            call = next((c for c in body[k:k + 40] if c.mnemonic == 'call'), None)
+            if call is None:
+                break
+            off = pe.rva_to_off(exe, call.address) + 1
+            return off, int(call.op_str, 16)
+    raise _unsupported('user panel card child')
+
+
+# MediaPlayer's icons: Discord icons it hardly ever shows, whose pictures are replaced by these (phoxis/icons/*.svg).
+# Keep in step with phoxis-dll/src/icons.rs.
+ICON_CARRIERS = {'HammerRetry': 'shuffle', 'PuzzlePieceRetry': 'previous', 'PaintbrushThickRetry': 'play',
+                 'PaintbrushThinRetry': 'pause', 'StickerRetry': 'next', 'WidgetsRetry': 'repeat',
+                 'StageRetry': 'repeat-one', 'FlagRetry': 'open', 'CalendarRetry': 'volume-0',
+                 'GroupRetry': 'volume-1', 'ThreadRetry': 'volume-2', 'UserRetry': 'volume-3'}
+
+
+def _icon_bundle(exe):
+    """Discord's built-in icons: a bundle header {names ptr, count, entries ptr, count, dictionaries ptr, count,
+    blob ptr, blob len}. Names are sorted {ptr, len, index} ('icons/Name.svg'); entries are {u32 start, u32 end,
+    u32 size, u8 1, u8 1, u16 0}: a zstd frame at blob[start..end] compressed with the dictionary at the start of the
+    blob. Returns (header file offset, {name: index})."""
+    e = None
+    for m in re.finditer(rb'icons/HammerRetry\.svg', exe):  # the name is in more than one table: the bundle's has {ptr, 21, index}
+        for c in re.finditer(re.escape(struct.pack('<QQ', BASE + pe.off_to_rva(exe, m.start()), 21)), exe):
+            if struct.unpack_from('<Q', exe, c.end())[0] < 0x10000:
+                e = c
+    if not e:
+        raise _unsupported('icon names')
+    ok = lambda o: (BASE < struct.unpack_from('<Q', exe, o)[0] < BASE + 0x20000000 and 0 < struct.unpack_from('<Q', exe, o + 8)[0] < 300
+                    and struct.unpack_from('<Q', exe, o + 16)[0] < 0x10000)
+    start = e.start()
+    while ok(start - 24):
+        start -= 24
+    h = re.search(re.escape(struct.pack('<Q', BASE + pe.off_to_rva(exe, start))), exe)
+    if not h:
+        raise _unsupported('icon bundle header')
+    hdr = h.start()
+    names, count = struct.unpack_from('<QQ', exe, hdr)
+    index = {}
+    for k in range(count):
+        ptr, n, idx = struct.unpack_from('<QQQ', exe, start + 24 * k)
+        so = pe.rva_to_off(exe, ptr - BASE)
+        index[bytes(exe[so:so + n]).decode()] = idx
+    return hdr, index
+
+
+def _replace_icons(exe, data, va):
+    """Appends the carriers' new pictures to `data` (the .phoxis section at `va`) as zstd frames made with the icon
+    blob's own dictionary, and points the carriers' entries at them (offsets from the blob, which ends before .phoxis;
+    the blob's length is extended to reach them)."""
+    import zstandard
+    hdr, index = _icon_bundle(exe)
+    _, _, entries, n_entries, dicts, _, blob, blob_len = struct.unpack_from('<8Q', exe, hdr)
+    blob_rva, entries_off = blob - BASE, pe.rva_to_off(exe, entries - BASE)
+    d0, d1 = struct.unpack_from('<II', exe, pe.rva_to_off(exe, dicts - BASE))
+    bo = pe.rva_to_off(exe, blob_rva)
+    comp = zstandard.ZstdCompressor(level=19, dict_data=zstandard.ZstdCompressionDict(bytes(exe[bo + d0:bo + d1])))
+    folder = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'icons')
+    end = blob_len
+    for carrier, name in ICON_CARRIERS.items():
+        idx = index.get(f'icons/{carrier}.svg')
+        if idx is None or idx >= n_entries:
+            raise _unsupported('icon ' + carrier)
+        svg = open(os.path.join(folder, name + '.svg'), 'rb').read()
+        frame = comp.compress(svg)
+        start = va + len(data) - blob_rva
+        data += frame
+        end = max(end, start + len(frame))
+        struct.pack_into('<IIIBBH', exe, entries_off + 16 * idx, start, start + len(frame), len(svg), 1, 1, 0)
+    struct.pack_into('<Q', exe, hdr + 56, end)
+
+
+def _image_parts(exe):
+    """GPUI's image element, for MediaPlayer's album art: img(out, &source) (Img is 0x560 bytes: Interactivity, the
+    32-byte ImageSource at 0x4f0, then its fit/flags ending `mov word [rsi+0x530], 1; mov dword [rsi+0x538], 0`);
+    ImageSource::from(out, str, len) (a path that is not a URL loads through the asset lookup); and Img's
+    into_any_element(out, &img) (copies the 0x560 bytes, then AnyElement::new)."""
+    import capstone
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    imgs = {_function(exe, pe.off_to_rva(exe, m.start()))[0] for m in
+            re.finditer(rb'\x66\xc7\x86\x30\x05\x00\x00\x01\x00\xc7\x86\x38\x05\x00\x00\x00\x00\x00\x00', exe)}
+    if not imgs:
+        raise _unsupported('img')
+    img = max(imgs, key=lambda f: len(_direct_callers(exe, f)))  # one copy per source type: the general one is used most
+    b0, b1 = _function(exe, img)
+    body = list(md.disasm(bytes(exe[pe.rva_to_off(exe, b0):pe.rva_to_off(exe, b1)]), b0))
+    new = int(next(i for i in body if i.mnemonic == 'call').op_str, 16)  # Interactivity::new()
+    source = None
+    for c in _direct_callers(exe, new):
+        f0, f1 = _function(exe, c)
+        ins = list(md.disasm(bytes(exe[pe.rva_to_off(exe, f0):pe.rva_to_off(exe, f1)]), f0))
+        for k, i in enumerate(ins):
+            if i.mnemonic == 'call' and i.op_str == hex(new):
+                nxt = next((n for n in range(k + 1, min(k + 8, len(ins))) if ins[n].mnemonic == 'call'), None)
+                if nxt and {'rdx, rbx', 'r8, rdi'} <= {x.op_str for x in ins[nxt - 3:nxt]}:
+                    source = int(ins[nxt].op_str, 16)
+    if source is None:
+        raise _unsupported('image source')
+    into = re.compile(rb'\x56\x57\x48\x81\xec\x88\x05\x00\x00\x48\x89\xce\x48\x8d\x7c\x24\x28\x41\xb8\x60\x05\x00\x00')
+    any_ = None
+    for c in _direct_callers(exe, img):
+        f0, f1 = _function(exe, c)
+        ins = list(md.disasm(bytes(exe[pe.rva_to_off(exe, f0):pe.rva_to_off(exe, f1)]), f0))
+        for k, i in enumerate(ins):
+            if i.mnemonic == 'call' and i.op_str == hex(img):
+                for j in ins[k + 1:k + 30]:
+                    if j.mnemonic == 'call' and j.op_str.startswith('0x'):
+                        t = int(j.op_str, 16)
+                        if into.match(exe, pe.rva_to_off(exe, t)):
+                            any_ = t
+                            break
+            if any_:
+                break
+        if any_:
+            break
+    if any_ is None:
+        raise _unsupported('img into element')
+    return {'img': img, 'image_source': source, 'img_any': any_}
+
+
+def _canvas_parts(exe):
+    """GPUI's canvas, for MediaPlayer's bars (its prepaint closure gets the element's bounds every frame): a
+    Canvas<()> is 0x2a0 bytes, its StyleRefinement at 0 (from StyleRefinement::default, 0x280 bytes) then two boxed
+    closures (data, vtable) for prepaint at 0x280 and paint at 0x290. Discord's canvas builders store them as
+    `mov [rsi+0x280], rdi; mov [rsi+0x288], rbx; mov [rsi+0x290], rdi; mov [rsi+0x298], r14` after calling the
+    default; their caller turns the canvas into an element with its last call (into_any_element(out, &canvas))."""
+    import capstone
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    pat = re.compile(rb'\x48\x89\xbe\x80\x02\x00\x00\x48\x89\x9e\x88\x02\x00\x00\x48\x89\xbe\x90\x02\x00\x00\x4c\x89\xb6\x98\x02\x00\x00')
+    for m in pat.finditer(exe):
+        b0, b1 = _function(exe, pe.off_to_rva(exe, m.start()))
+        body = list(md.disasm(bytes(exe[pe.rva_to_off(exe, b0):pe.rva_to_off(exe, b1)]), b0))
+        calls = [int(i.op_str, 16) for i in body if i.mnemonic == 'call' and i.op_str.startswith('0x')]
+        callers = _direct_callers(exe, b0)
+        if not calls or len(callers) != 1:
+            continue
+        c0, c1 = _function(exe, callers[0])
+        cb = list(md.disasm(bytes(exe[pe.rva_to_off(exe, c0):pe.rva_to_off(exe, c1)]), c0))
+        last = [int(i.op_str, 16) for i in cb if i.mnemonic == 'call' and i.op_str.startswith('0x')]
+        if last:
+            return {'style_default': calls[0], 'canvas_any': last[-1]}
+    raise _unsupported('canvas')
+
+
+def _deferred_any(exe):
+    """GPUI's deferred(child) (painted after everything else, on top), for notices in the window's corner: a Deferred
+    is {child AnyElement (0x20 bytes), priority}; returns its into_any_element(out, &deferred). Found from its type
+    name: the profiler scope naming it is called from its request_layout, which a jump stub in its element vtable
+    ({drop, size 0x60, align 8, ...}) leads to; into_any_element is the function putting that vtable in place."""
+    name = re.search(rb'gpui::elements::deferred::Deferred', exe)
+    if not name:
+        raise _unsupported('deferred')
+    scope = {_function(exe, pe.off_to_rva(exe, r))[0] for r in _code_refs(exe, pe.off_to_rva(exe, name.start()))}
+    layout = {c for f in scope for c in (_function(exe, x)[0] for x in _direct_callers(exe, f))}
+    text = next(sec for sec in pe.headers(exe)[2] if sec[0].startswith(b'.text'))
+    t0 = pe.rva_to_off(exe, text[2])
+    best = None
+    for m in re.finditer(rb'\xe9(....)', exe[t0:t0 + text[1]], re.S):
+        at = text[2] + m.start()
+        if at + 5 + struct.unpack('<i', m.group(1))[0] not in layout:
+            continue
+        for slot in re.finditer(re.escape(struct.pack('<Q', BASE + at)), exe):
+            vt = pe.off_to_rva(exe, slot.start()) - 0x20
+            if struct.unpack_from('<QQ', exe, pe.rva_to_off(exe, vt) + 8) != (0x60, 8):
+                continue
+            for r in _code_refs(exe, vt):
+                f = _function(exe, pe.off_to_rva(exe, r))[0]
+                n = len(_direct_callers(exe, f))
+                if best is None or n > best[1]:
+                    best = (f, n)
+    if best is None:
+        raise _unsupported('deferred element')
+    return best[0]
+
+
+ANCHORED_NEW = bytes.fromhex('4889c848c7414000000000' '66c7417c0000' 'c7415c02000000' 'c6414800' 'c7417000000000' 'c3')
+
+
+def _anchored_parts(exe):
+    """GPUI's anchored(), for a banner pinned to a place in the window (it ignores scrolling): an Anchored is 0x80
+    bytes: its children (SmallVec<[AnyElement; 2]>, length at 0x40), anchor position Option<Point> (tag 0x48, point
+    0x4c), fit mode at 0x5c, offset at 0x70, anchor corner at 0x7c, position mode at 0x7d. Returns anchored()
+    (out) (its whole body is the defaults above), child(&mut anchored, &element) (the SmallVec push its callers use)
+    and into_any_element(out, &anchored) (found from the type name as for deferred: drawable size 0xe0)."""
+    import capstone
+    md = capstone.Cs(capstone.CS_ARCH_X86, capstone.CS_MODE_64)
+    news = [pe.off_to_rva(exe, m.start()) for m in re.finditer(re.escape(ANCHORED_NEW), exe)]
+    if len(news) != 1:
+        raise _unsupported('anchored')
+    new = news[0]
+    name = re.search(rb'gpui::elements::anchored::Anchored', exe)
+    if not name:
+        raise _unsupported('anchored element')
+    scope = {_function(exe, pe.off_to_rva(exe, r))[0] for r in _code_refs(exe, pe.off_to_rva(exe, name.start()))}
+    layout = {c for f in scope for c in (_function(exe, x)[0] for x in _direct_callers(exe, f))}
+    text = next(sec for sec in pe.headers(exe)[2] if sec[0].startswith(b'.text'))
+    t0 = pe.rva_to_off(exe, text[2])
+    best = None
+    for m in re.finditer(rb'\xe9(....)', exe[t0:t0 + text[1]], re.S):
+        at = text[2] + m.start()
+        if at + 5 + struct.unpack('<i', m.group(1))[0] not in layout:
+            continue
+        for slot in re.finditer(re.escape(struct.pack('<Q', BASE + at)), exe):
+            for d in range(0x8, 0x48, 8):
+                vt = pe.off_to_rva(exe, slot.start()) - d
+                if struct.unpack_from('<QQ', exe, pe.rva_to_off(exe, vt) + 8) != (0xe0, 8):
+                    continue
+                for r in _code_refs(exe, vt):
+                    f = _function(exe, pe.off_to_rva(exe, r))[0]
+                    n = len(_direct_callers(exe, f))
+                    if best is None or n > best[1]:
+                        best = (f, n)
+    if best is None:
+        raise _unsupported('anchored into_any')
+    # child: the call after anchored() in a function that also calls into_any, taking (&anchored, &element)
+    child = None
+    for c in _direct_callers(exe, new):
+        f0, f1 = _function(exe, c)
+        ins = list(md.disasm(bytes(exe[pe.rva_to_off(exe, f0):pe.rva_to_off(exe, f1)]), f0))
+        calls = [int(i.op_str, 16) for i in ins if i.mnemonic == 'call' and i.op_str.startswith('0x')]
+        if best[0] in calls and new in calls:
+            k = calls.index(new)
+            for t in calls[k + 1:]:
+                body = exe[pe.rva_to_off(exe, t):pe.rva_to_off(exe, t) + 0x60]
+                if b'\x48\x8b\x46\x40\xba\x02\x00\x00\x00\x48\x83\xf8\x03' in body:
+                    child = t
+                    break
+        if child:
+            break
+    if child is None:
+        raise _unsupported('anchored child')
+    return {'anchored': new, 'anchored_child': child, 'anchored_any': best[0]}
+
+
+ASSET_LOOKUP_START = bytes.fromhex('415741565657534881ec300100004d89c64989d74889cb488d742420')
+
+
+def _asset_lookup(exe):
+    """Discord's asset lookup, lookup(out 0x58, path ptr, len): asks each built-in bundle in turn; out[0] = 2 when no
+    bundle has the path. Icons load through it as 'icons/<Name>.svg'. Returns its RVA; its first 14 bytes (push r15;
+    push r14; push rsi; push rdi; push rbx; sub rsp, 0x130) get replaced by a jump to the asset stub."""
+    ms = list(re.finditer(re.escape(ASSET_LOOKUP_START), exe))
+    if len(ms) != 1:
+        raise _unsupported('asset lookup')
+    return pe.off_to_rva(exe, ms[0].start())
+
+
 def _panel_parts(exe):
     """The mana node API GameActivityToggle builds its user panel button with (see gameactivity.rs):
     node_new() -> Rc<Node>; node_id(node, str, len) -> node; node_style(&node) -> &mut StyleRefinement;
@@ -606,8 +877,43 @@ def _memcpys(exe, beg, end):
     return {t for t in targets if memcpy.match(bytes(exe[pe.rva_to_off(exe, t):pe.rva_to_off(exe, t) + 14]))}
 
 
+def _locations(exe, path):
+    """RVAs of Rust panic Locations ({&str file, u32 line, u32 col}) whose file ends with `path`."""
+    rd = next(sec for sec in pe.headers(exe)[2] if sec[0].startswith(b'.rdata'))
+    q = np.frombuffer(exe, np.uint64, rd[3] // 8, rd[4])
+    # the same path can be stored more than once
+    ends = np.array([BASE + pe.off_to_rva(exe, m.end()) for m in re.finditer(re.escape(path), exe)], np.uint64)
+    c = np.nonzero(np.isin(q[:-2] + q[1:-1], ends) & (q[1:-1] < 400))[0]
+    return [rd[2] + int(i) * 8 for i in c]
+
+
+def _edit_text(exe):
+    """(call site, target): opening a message's edit box (chat/pane_edit.rs) fills the box's rich text state
+    (mana-gpui rich_text/state.rs) with `target(out: &mut String, message)`, the message's text:
+    `call target; nop; lea rdx,[rbp+x]; lea r8,[rbp+y]; mov rcx,rdi; call set_text`. Other boxes are filled the same
+    way; only this target is a ToString (it names alloc's string.rs)."""
+    states = {_function(exe, pe.off_to_rva(exe, r))[0] for r in _code_refs(exe, _locations(exe, b'rich_text\\state.rs'))}
+    string_rs = set(_locations(exe, b'alloc\\src\\string.rs'))
+
+    def to_string(fn):
+        return any(k == 'lea' and t in string_rs for k, t in _leas_and_calls(exe, *_function(exe, fn)))
+    text = next(sec for sec in pe.headers(exe)[2] if sec[0].startswith(b'.text'))
+    raw, size = text[4], text[1]
+    sites = []
+    # starts at the nop (a literal prefix is much faster to search for than the call before it)
+    for m in re.finditer(rb'(?<=\xe8....)\x90\x48\x8d\x55.\x4c\x8d\x45.\x48\x89\xf9\xe8(....)', exe[raw:raw + size], re.S):
+        at = raw + m.start() - 5
+        target = pe.off_to_rva(exe, at) + 5 + struct.unpack_from('<i', exe, at + 1)[0]
+        if pe.off_to_rva(exe, raw + m.end()) + struct.unpack('<i', m.group(1))[0] in states and to_string(target):
+            sites.append(at)
+    if len(sites) != 1:
+        raise _unsupported('message edit text')
+    site = pe.off_to_rva(exe, sites[0])
+    return site, site + 5 + struct.unpack_from('<i', exe, sites[0] + 1)[0]
+
+
 def _direct_callers(exe, target):
-    """Function start RVAs (from .pdata) of every direct `call rel32` to target in .text."""
+    """Function start RVAs (from .pdata) of every direct `call rel32` to target (or to any of them, given a list)."""
     text = next(sec for sec in pe.headers(exe)[2] if sec[0].startswith(b'.text'))
     va, size, raw = text[2], text[1], text[4]
     b = np.frombuffer(exe, np.uint8, size, raw)
@@ -615,7 +921,7 @@ def _direct_callers(exe, target):
     d = (b[i + 1].astype(np.int64) | b[i + 2].astype(np.int64) << 8 | b[i + 3].astype(np.int64) << 16
          | b[i + 4].astype(np.int64) << 24)
     d = np.where(d >= 1 << 31, d - (1 << 32), d)
-    return sorted({_function(exe, int(x) + va)[0] for x in i[i + va + 5 + d == target]})
+    return sorted({_function(exe, int(x) + va)[0] for x in i[np.isin(i + va + 5 + d, target)]})
 
 
 def _frame_encoder(exe):
@@ -664,6 +970,18 @@ def _gateway_slots(exe):
         if missing:
             raise _unsupported('gateway handlers ' + ', '.join(missing))
         out += [(i, slots[n]) for i, n in enumerate(GATEWAY_EVENTS)]
+    # each entry gets its own event number (phoxis.dll keeps one original handler per number): 14, 15, ...
+    n = len(GATEWAY_EVENTS)
+    for name in GATEWAY_EVENTS_ELSEWHERE:
+        found = 0
+        for m in re.finditer(re.escape(name.encode()), exe):
+            for e in re.finditer(re.escape(struct.pack('<QQ', BASE + pe.off_to_rva(exe, m.start()), len(name))), exe):
+                if e.start() % 8 == 0 and in_text(struct.unpack_from('<Q', exe, e.end())[0]) and found < 2:
+                    out.append((n, pe.off_to_rva(exe, e.end())))
+                    n += 1
+                    found += 1
+        if not found:
+            raise _unsupported('gateway handler ' + name)
     return out
 
 
@@ -717,64 +1035,110 @@ def _alloc(exe, on_click):
     return a
 
 
+MISSING = []  # features left off by the last patch, for the installer to tell
+
+
+def _optional(name, find, f, keys):
+    try:
+        find()
+    except (RuntimeError, AssertionError, ValueError, IndexError, KeyError, StopIteration, struct.error):
+        for k in keys:
+            f[k] = 0
+        MISSING.append(name)
+
+
 def _add_phoxis_section(exe, plain):
+    MISSING.clear()
     f = _building_blocks(exe)
     f['plain'] = plain
-    route = _one(exe, re.escape(b'/typing\x00external/'), 'typing route')
-    f['typing_route'] = pe.off_to_rva(exe, route.start())
-    f['frame_encode'] = _frame_encoder(exe)
-    # afk threshold: imul rcx,rax,1000; cmp rcx,600000; mov eax,600000; cmovb rax,rcx (23 bytes; rax = ms)
-    afk = _one(exe, re.escape(bytes.fromhex('4869c8e80300004881f9c0270900b8c0270900480f42c1')), 'afk timeout')
-    f['afk_timeout'] = pe.off_to_rva(exe, afk.start())
-    # typing indicator: lea rax,[r8-1]; cmp rax,3; jae several  (names for 1-3 typers, else "Several people")
-    several = _str_rva(exe, b'SEVERAL_USERS_TYPINGaONE_USER_TYPING', 'typing indicator text')
-    refs = _code_refs(exe, several)
-    if len(refs) != 1:
-        raise _unsupported('typing indicator')
-    beg, end = (pe.rva_to_off(exe, r) for r in _function(exe, pe.off_to_rva(exe, refs[0])))
-    ms = list(re.finditer(rb'\x49\x8d\x40\xff\x48\x83\xf8\x03\x73', exe[beg:end]))
-    if len(ms) != 1:
-        raise _unsupported('typing indicator limit')
-    f['typing_names'] = pe.off_to_rva(exe, beg + ms[0].start() + 7)  # the imm8 3
-    # GPUI line shaper: the only caller of the run splitter, which owns the "TextRuns do not cover" assert
-    cover = _str_rva(exe, b'`TextRun`s do not cover the entire to be shaped text', 'TextRun assert')
-    refs = [r for r in _code_refs(exe, cover)]
-    splitters = {_function(exe, pe.off_to_rva(exe, r))[0] for r in refs}
-    if len(splitters) != 1:
-        raise _unsupported('text run splitter')
-    shapers = _direct_callers(exe, splitters.pop())
-    if len(shapers) != 1:
-        raise _unsupported('line shaper')
-    f['line_shape'] = shapers[0]
-    # message JSON body: the CreateMessage serializer names "enforce_nonce" etc.; its one caller serializes to a Vec and
-    # copies it into the request with `mov rcx,rsi; mov rdx,rdi; call copy` (rcx = out, rdx/r8 = bytes). FakeNitro
-    # redirects that call to rewrite the JSON first.
-    fields = _str_rva(exe, b'enforce_noncettsmessage_reference', 'message fields')
-    sers = {_function(exe, pe.off_to_rva(exe, r))[0] for r in _code_refs(exe, fields)}
-    encoders = {c for ser in sers for c in _direct_callers(exe, ser)}
-    sites = []
-    for enc in encoders:
-        b0, b1 = (pe.rva_to_off(exe, x) for x in _function(exe, enc))
-        sites += [b0 + m.start() + 6 for m in re.finditer(rb'\x48\x89\xf1\x48\x89\xfa\xe8', exe[b0:b1])]
-    if len(sites) != 1:
-        raise _unsupported('message body copy')
-    f['body_copy_call'] = pe.off_to_rva(exe, sites[0])
-    f['body_copy'] = f['body_copy_call'] + 5 + struct.unpack_from('<i', exe, sites[0] + 1)[0]
+    # features that can be missing from a newer or older Discord: each is left off (rva 0) on its own, and the
+    # DLL skips it, instead of the whole install failing
+    def typing_route():
+        route = _one(exe, re.escape(b'/typing\x00external/'), 'typing route')
+        f['typing_route'] = pe.off_to_rva(exe, route.start())
+    def afk_timeout():
+        # afk threshold: imul rcx,rax,1000; cmp rcx,600000; mov eax,600000; cmovb rax,rcx (23 bytes; rax = ms)
+        afk = _one(exe, re.escape(bytes.fromhex('4869c8e80300004881f9c0270900b8c0270900480f42c1')), 'afk timeout')
+        f['afk_timeout'] = pe.off_to_rva(exe, afk.start())
+    def typing_names():
+        # typing indicator: lea rax,[r8-1]; cmp rax,3; jae several  (names for 1-3 typers, else "Several people")
+        several = _str_rva(exe, b'SEVERAL_USERS_TYPINGaONE_USER_TYPING', 'typing indicator text')
+        refs = _code_refs(exe, several)
+        if len(refs) != 1:
+            raise _unsupported('typing indicator')
+        beg, end = (pe.rva_to_off(exe, r) for r in _function(exe, pe.off_to_rva(exe, refs[0])))
+        ms = list(re.finditer(rb'\x49\x8d\x40\xff\x48\x83\xf8\x03\x73', exe[beg:end]))
+        if len(ms) != 1:
+            raise _unsupported('typing indicator limit')
+        f['typing_names'] = pe.off_to_rva(exe, beg + ms[0].start() + 7)  # the imm8 3
+    def line_shape():
+        # GPUI line shaper: the only caller of the run splitter, which owns the "TextRuns do not cover" assert
+        cover = _str_rva(exe, b'`TextRun`s do not cover the entire to be shaped text', 'TextRun assert')
+        refs = [r for r in _code_refs(exe, cover)]
+        splitters = {_function(exe, pe.off_to_rva(exe, r))[0] for r in refs}
+        if len(splitters) != 1:
+            raise _unsupported('text run splitter')
+        shapers = _direct_callers(exe, splitters.pop())
+        if len(shapers) != 1:
+            raise _unsupported('line shaper')
+        f['line_shape'] = shapers[0]
+    def body_copy():
+        # message JSON body: the CreateMessage serializer names "enforce_nonce" etc.; its one caller serializes to a Vec and
+        # copies it into the request with `mov rcx,rsi; mov rdx,rdi; call copy` (rcx = out, rdx/r8 = bytes). FakeNitro
+        # redirects that call to rewrite the JSON first.
+        fields = _str_rva(exe, b'enforce_noncettsmessage_reference', 'message fields')
+        sers = {_function(exe, pe.off_to_rva(exe, r))[0] for r in _code_refs(exe, fields)}
+        encoders = {c for ser in sers for c in _direct_callers(exe, ser)}
+        sites = []
+        for enc in encoders:
+            b0, b1 = (pe.rva_to_off(exe, x) for x in _function(exe, enc))
+            sites += [b0 + m.start() + 6 for m in re.finditer(rb'\x48\x89\xf1\x48\x89\xfa\xe8', exe[b0:b1])]
+        if len(sites) != 1:
+            raise _unsupported('message body copy')
+        f['body_copy_call'] = pe.off_to_rva(exe, sites[0])
+        f['body_copy'] = f['body_copy_call'] + 5 + struct.unpack_from('<i', exe, sites[0] + 1)[0]
+    def edit_text():
+        f['edit_text_call'], f['edit_text'] = _edit_text(exe)
+    def frame_encode():
+        f['frame_encode'] = _frame_encoder(exe)
+    for name, find, keys in [('TypingTweaks', typing_route, ['typing_route']), ('IgnoreActivities and CustomRPC', frame_encode, ['frame_encode']),
+                             ('CustomIdle', afk_timeout, ['afk_timeout']), ('TypingTweaks names', typing_names, ['typing_names']),
+                             ('Red deleted messages', line_shape, ['line_shape']), ('FakeNitro sending', body_copy, ['body_copy_call', 'body_copy']),
+                             ('Clean edit box', edit_text, ['edit_text_call', 'edit_text'])]:
+        _optional(name, find, f, keys)
     f['alloc'] = _alloc(exe, f['on_click'])
     table, load, exit_ = _page_switch(exe)
     panel_site, f['panel_child'] = _panel_child_site(exe)
+    host_site, f['host_child'] = _panel_host_site(exe)
+    asset_lookup = _asset_lookup(exe)
+    f.update(_image_parts(exe))
+    f.update(_canvas_parts(exe))
+    f['deferred_any'] = _deferred_any(exe)
+    f.update(_anchored_parts(exe))
     f.update(_panel_parts(exe))
     ready_apply, ready_calls = _ready_apply(exe)
     f['privacy_set'], privacy_seen_calls, privacy_capture_calls = _privacy_toggle(exe)
-    f['stream_allowed'], f['stream_presets'] = _stream_quality(exe)
-    f['premium_caps'] = _premium_caps(exe)
+    def stream():
+        f['stream_allowed'], f['stream_presets'] = _stream_quality(exe)
+
+    def caps():
+        f['premium_caps'] = _premium_caps(exe)
+    _optional('FakeNitro streaming quality', stream, f, ['stream_allowed', 'stream_presets'])
+    _optional('FakeNitro features', caps, f, ['premium_caps'])
     f.update(_voice_sites(exe))
-    nt, tr = notrack(exe), trust(exe)
-    f.update(sci_route=nt['sci_route'], metrics_route=nt['metrics_route'], dsn1=nt['dsn'][0], dsn2=nt['dsn'][1],
-             sci_event=nt['sci_event'], trust_link=tr['trust_link'], danger_ext=tr['danger_ext'])
+    def blocker():
+        nt = notrack(exe)
+        f.update(sci_route=nt['sci_route'], metrics_route=nt['metrics_route'], dsn1=nt['dsn'][0], dsn2=nt['dsn'][1],
+                 sci_event=nt['sci_event'])
+
+    def trusting():
+        tr = trust(exe)
+        f.update(trust_link=tr['trust_link'], danger_ext=tr['danger_ext'])
+    _optional('NoTrack', blocker, f, ['sci_route', 'metrics_route', 'dsn1', 'dsn2', 'sci_event'])
+    _optional('AlwaysTrust', trusting, f, ['trust_link', 'danger_ext'])
 
     va = pe.next_va(exe)
-    f['vol_scale'] = f['ready_slot'] = f['privacy_capture'] = f['privacy_seen'] = 0  # set below
+    f['vol_scale'] = f['ready_slot'] = f['privacy_capture'] = f['privacy_seen'] = f['asset_slot'] = 0  # set below
     data = bytearray(b'PHOXIS01' + struct.pack('<I', len(FN_ORDER)) + struct.pack(f'<{len(FN_ORDER)}I', *(f[k] for k in FN_ORDER)))
     slots = _gateway_slots(exe)
     data += struct.pack('<I', len(slots)) + b''.join(struct.pack('<II', i, slot) for i, slot in slots)
@@ -798,6 +1162,34 @@ def _add_phoxis_section(exe, plain):
     pcode += b'\x48\x89\xc1' b'\x48\x8b\x54\x24\x38' b'\x48\x83\xc4\x28'                  # mov rcx, rax; restore rdx; add rsp,0x28
     pcode += b'\xe9' + struct.pack('<i', f['panel_child'] - (panel_stub + len(pcode) + 5))        # jmp panel_child
     data += pcode
+    data += bytes(-len(data) % 16)
+    # MediaPlayer: replaces `call child(out, host, &card)` with phoxis_page(out, 201, host, &card), which adds the
+    # player's card to the host first and then the user panel's card, returning out
+    host_stub = va + len(data)
+    hcode = bytearray(b'\x4d\x89\xc1' b'\x49\x89\xd0')                       # mov r9, r8 (card); mov r8, rdx (host)
+    hcode += b'\xba' + struct.pack('<I', PAGE_PANEL_HOST)                     # edx = page (rcx = out)
+    hcode += b'\xff\x25' + struct.pack('<i', iat - (host_stub + len(hcode) + 6))  # jmp [iat] phoxis_page
+    data += hcode
+    _rel32(exe, host_site, host_stub)
+    _replace_icons(exe, data, va)
+    data += bytes(-len(data) % 8)
+    # MediaPlayer's icons: the asset lookup first asks the function phoxis.dll writes into asset_slot,
+    # fn(out, path, len) -> bool; true: it filled `out` (the lookup returns it), false: the lookup runs as before
+    f['asset_slot'] = va + len(data)
+    struct.pack_into('<I', data, 12 + 4 * FN_ORDER.index('asset_slot'), f['asset_slot'])
+    data += bytes(8)
+    asset_stub = va + len(data)
+    ac = bytearray(b'\x48\x83\x3d') + struct.pack('<i', f['asset_slot'] - (asset_stub + 8)) + b'\x00'  # cmp qword [slot], 0
+    ac += b'\x74\x22'                                                                  # je original
+    ac += b'\x51\x52\x41\x50\x41\x51\x48\x83\xec\x28'                          # push rcx, rdx, r8, r9; sub rsp, 0x28
+    ac += b'\xff\x15' + struct.pack('<i', f['asset_slot'] - (asset_stub + len(ac) + 6))  # call [slot]
+    ac += b'\x48\x83\xc4\x28\x41\x59\x41\x58\x5a\x59'                          # add rsp, 0x28; pop r9, r8, rdx, rcx
+    ac += b'\x84\xc0\x74\x04\x48\x89\xc8\xc3'                                    # test al, al; je original; mov rax, rcx; ret
+    ac += bytes(ASSET_LOOKUP_START[:14])                                              # original: the replaced instructions
+    ac += b'\xe9' + struct.pack('<i', asset_lookup + 14 - (asset_stub + len(ac) + 5))  # jmp lookup + 14
+    data += ac
+    lo = pe.rva_to_off(exe, asset_lookup)
+    exe[lo:lo + 14] = b'\xe9' + struct.pack('<i', asset_stub - (asset_lookup + 5)) + b'\x90' * 9
     data += bytes(-len(data) % 8)
     # RelationshipNotifier: READY's apply call goes through a stub that first hands the JSON (r8, r9) to the function
     # phoxis.dll writes into ready_slot (nothing while it is 0), keeping every argument register as it was.

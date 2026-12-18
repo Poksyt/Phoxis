@@ -141,48 +141,50 @@ fn say(k: Kind, w: &Who) {
     }
 }
 
-/// The installed Windows voices as (name, name), "Windows default" first; read once, through PowerShell.
+/// Windows' speech voices as (shown name, name), "Windows default" first; read once. Windows.Media.SpeechSynthesis
+/// lists the OneCore (Narrator) voices too, which System.Speech doesn't see.
 pub fn voices() -> &'static [(&'static str, &'static str)] {
     static V: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std::sync::OnceLock::new();
     V.get_or_init(|| {
         use std::os::windows::process::CommandExt;
         let out = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command",
-                   "Add-Type -AssemblyName System.Speech; (New-Object System.Speech.Synthesis.SpeechSynthesizer).GetInstalledVoices() | ForEach-Object { $_.VoiceInfo.Name }"])
+                   "$null = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType = WindowsRuntime]; \
+                    [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | ForEach-Object { $_.DisplayName + '|' + $_.Language }"])
             .creation_flags(0x0800_0000)
             .output();
         let text = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
         std::iter::once(("Windows default", ""))
-            .chain(text.lines().map(str::trim).filter(|l| !l.is_empty()).map(|l| {
-                let l: &'static str = Box::leak(l.to_string().into_boxed_str());
-                (l, l)
+            .chain(text.lines().filter_map(|l| l.trim().split_once('|')).map(|(name, lang)| {
+                (leak(format!("{name} ({lang})")), leak(name.to_string()))
             }))
             .collect()
     })
 }
 
-/// SAPI's rate is -10..10 (about 1/3x to 3x, exponential); Vencord's is a multiplier, 0.1..10.
-pub fn sapi_rate(multiplier: f32) -> i32 {
-    ((multiplier.max(0.01).ln() / 3f32.ln()) * 10.0).round().clamp(-10.0, 10.0) as i32
-}
-
-/// Says text with Windows' built-in speech through PowerShell, without waiting for it. Everything (text, voice,
-/// volume, rate) goes in environment variables, never in the command line, so names can't inject commands.
+/// Says text with Windows' speech (Windows.Media.SpeechSynthesis, so OneCore voices work) through PowerShell, without
+/// waiting for it. Everything (text, voice, volume, speed) goes in environment variables, never in the command line,
+/// so names can't inject commands.
 pub fn speak(text: &str) {
     use std::os::windows::process::CommandExt;
     let num = |key: &str, default: f32| crate::option(&format!("VcNarrator.{key}")).and_then(|v| v.parse::<f32>().ok()).unwrap_or(default);
-    let volume = (num("volume", 1.0).clamp(0.0, 1.0) * 100.0).round() as i32;
-    let rate = sapi_rate(num("rate", 1.0));
-    let script = "Add-Type -AssemblyName System.Speech; $s = New-Object System.Speech.Synthesis.SpeechSynthesizer; \
-        $v = $env:PHOXIS_VOICE; if ($v) { $m = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Name -like \"*$v*\" } | Select-Object -First 1; \
-        if ($m) { $s.SelectVoice($m.VoiceInfo.Name) } } \
-        $s.Volume = [int]$env:PHOXIS_VOLUME; $s.Rate = [int]$env:PHOXIS_RATE; $s.Speak($env:PHOXIS_TTS)";
+    let script = "Add-Type -AssemblyName System.Runtime.WindowsRuntime; \
+        $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' } | Select-Object -First 1; \
+        $null = [Windows.Media.SpeechSynthesis.SpeechSynthesizer, Windows.Media.SpeechSynthesis, ContentType = WindowsRuntime]; \
+        $null = [Windows.Storage.Streams.IInputStream, Windows.Storage.Streams, ContentType = WindowsRuntime]; \
+        $s = New-Object Windows.Media.SpeechSynthesis.SpeechSynthesizer; $v = $env:PHOXIS_VOICE; \
+        if ($v) { $m = [Windows.Media.SpeechSynthesis.SpeechSynthesizer]::AllVoices | Where-Object { $_.DisplayName -eq $v -or $v -like \"$($_.DisplayName)*\" } | Select-Object -First 1; if ($m) { $s.Voice = $m } } \
+        $s.Options.AudioVolume = [double]$env:PHOXIS_VOLUME; $s.Options.SpeakingRate = [double]$env:PHOXIS_RATE; \
+        $t = $asTask.MakeGenericMethod([Windows.Media.SpeechSynthesis.SpeechSynthesisStream]).Invoke($null, @($s.SynthesizeTextToStreamAsync($env:PHOXIS_TTS))); $null = $t.Wait(-1); \
+        $in = [System.IO.WindowsRuntimeStreamExtensions].GetMethod('AsStreamForRead', [Type[]]@([Windows.Storage.Streams.IInputStream])).Invoke($null, @($t.Result)); \
+        $ms = New-Object IO.MemoryStream; $in.CopyTo($ms); $ms.Position = 0; (New-Object System.Media.SoundPlayer $ms).PlaySync()";
     let _ = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .env("PHOXIS_TTS", text)
         .env("PHOXIS_VOICE", crate::option("VcNarrator.voice").unwrap_or_default())
-        .env("PHOXIS_VOLUME", volume.to_string())
-        .env("PHOXIS_RATE", rate.to_string())
+        .env("PHOXIS_VOLUME", num("volume", 1.0).clamp(0.0, 1.0).to_string())
+        .env("PHOXIS_RATE", num("rate", 1.0).clamp(0.5, 6.0).to_string())
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .spawn();
 }
@@ -319,9 +321,4 @@ mod tests {
         assert_eq!(clean("東京 Tokyo 1", true), "Tokyo 1");
     }
 
-    #[test]
-    fn rate() {
-        assert_eq!((sapi_rate(1.0), sapi_rate(10.0), sapi_rate(0.1)), (0, 10, -10));
-        assert!(sapi_rate(2.0) > 0 && sapi_rate(0.5) < 0);
-    }
 }

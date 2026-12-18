@@ -31,7 +31,14 @@ fn limits(m: f64) -> (f64, f64, f32) {
 
 /// Sets the curve and caps, and lifts the 200 clamp on volumes loaded from synced settings.
 pub fn volume(on: bool) {
-    let m = crate::option("VolumeBooster.multiplier").and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(2.0);
+    // the maximum in percent; older settings kept a multiplier of 200%, moved over once so the slider shows it
+    let num = |k: &str| crate::option(&format!("VolumeBooster.{k}")).and_then(|v| v.trim().parse::<f64>().ok());
+    if num("max").is_none() {
+        if let Some(old) = num("multiplier") {
+            crate::set_option("VolumeBooster.max", &format!("{}", (old * 200.0).round()));
+        }
+    }
+    let m = num("max").map(|max| max / 200.0).unwrap_or(2.0);
     let (k, end, cap) = if on { limits(m) } else { (6.0, 200.0, 200.0) };
     let mut block = Vec::with_capacity(24);
     block.extend_from_slice(&k.to_le_bytes());

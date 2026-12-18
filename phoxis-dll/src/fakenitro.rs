@@ -270,7 +270,7 @@ extern "system" {
 }
 
 /// Executable memory within reach of a rel32 from Discord's code, holding `jmp [rip+0]; target`.
-unsafe fn near_jump(target: usize) -> Option<usize> {
+pub(crate) unsafe fn near_jump(target: usize) -> Option<usize> {
     let (sec, size) = crate::section(b".phoxis\0")?;
     let start = (sec + size + 0xffff) & !0xffff;
     for k in 0..0x4000 {

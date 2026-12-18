@@ -155,22 +155,33 @@ def patch_media(exe, ctx):
     """Redraws all of the picker's sprite sheets with Apple emoji (each 80px cell is matched to a Twemoji image to learn
     its emoji). Both versions are kept as backup/<install>/media(-apple)/<sha256(url)>.png; phoxis.dll swaps them into
     Discord's cache, also for sheets Discord downloads later."""
-    apple, twitter = _assets(ctx)
-    keys = [k for k in twitter if k in apple]
     F = 32
 
     def feat(im):  # grey-backed thumbnail as a vector
         bg = Image.new('RGBA', im.size, (128, 128, 128, 255))
         return np.asarray(Image.alpha_composite(bg, im.convert('RGBA')).convert('RGB').resize((F, F), Image.BILINEAR), np.float32).ravel()
 
-    tw = np.stack([feat(twitter[k]) for k in keys])
-    tw_sq = (tw ** 2).sum(1)
+    matcher = []
+
+    def match():  # the emoji images, loaded only when a sheet has to be drawn
+        if not matcher:
+            apple, twitter = _assets(ctx)
+            keys = [k for k in twitter if k in apple]
+            tw = np.stack([feat(twitter[k]) for k in keys])
+            matcher.extend([apple, keys, tw, (tw ** 2).sum(1)])
+        return matcher
+
     cached = _cached(ctx.media)
     os.makedirs(ctx.media_backup, exist_ok=True)
     os.makedirs(ctx.media_backup + '-apple', exist_ok=True)
     total = 0
     for url in _sheet_urls(exe):
         h = hashlib.sha256(url).hexdigest()
+        done = os.path.join(ctx.media_backup + '-apple', h + '.png')
+        if os.path.exists(done):  # drawn by an earlier install
+            for path in cached.get(h, []):
+                _write_body(path, open(done, 'rb').read())
+            continue
         orig = os.path.join(ctx.media_backup, h + '.png')
         if os.path.exists(orig):
             png = open(orig, 'rb').read()  # always start from the Twemoji sheet
@@ -191,6 +202,7 @@ def patch_media(exe, ctx):
         boxes = [b for b in boxes if sheet.crop(b).getbbox()]
         if not boxes:
             continue
+        apple, keys, tw, tw_sq = match()
         q = np.stack([feat(sheet.crop(b)) for b in boxes])
         dist = tw_sq[None, :] - 2 * q @ tw.T
         best = dist.argmin(1)
@@ -201,11 +213,11 @@ def patch_media(exe, ctx):
             sheet.paste(apple[keys[b]].resize((80, 80), Image.LANCZOS), box[:2])
             total += 1
         out = io.BytesIO()
-        sheet.save(out, 'PNG', optimize=True)
+        sheet.save(out, 'PNG', compress_level=1)  # a local cache file: fast beats small
         open(os.path.join(ctx.media_backup + '-apple', h + '.png'), 'wb').write(out.getvalue())
         for path in cached.get(h, []):
             _write_body(path, out.getvalue())
-    ctx.log(f'{NAME}: redrew {total} picker emoji')
+    ctx.log(f'{NAME}: redrew {total} picker emoji' if total else f'{NAME}: put the Apple emoji picker sheets in place')
 
 
 def restore_media(ctx):

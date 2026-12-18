@@ -12,6 +12,7 @@ pub const OPTIONS: &[crate::Opt] = &[
     crate::opt("spotify", "Spotify\nShown first whenever it is playing", Kind::Toggle(true)),
     crate::opt("others", "Other apps\nBrowsers, media players and anything else Windows sees playing", Kind::Toggle(true)),
     crate::opt("forgetCider", "Ask Cider again", Kind::Action(forget_cider)),
+    crate::opt("classic", "Classic window\nShow the player as a separate window over the panel, as before, instead of inside Discord", Kind::Toggle(false)),
 ];
 
 #[link(name = "user32")]
@@ -177,7 +178,22 @@ fn start_helper() {
                 crate::log("MediaPlayer: Cider allowed Phoxis");
                 continue;
             }
-            let now = parse(&line);
+            let mut now = parse(&line);
+            // during a volume drag and just after, the volume shown is the one dragged to, not the app's (lagging) report
+            let held = VOL_HOLD.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed().as_millis() < 1500);
+            if held || DRAG.load(Ordering::Relaxed) == BAR_VOLUME {
+                if let (Some(n), Some(old)) = (now.as_mut(), NOW.lock().unwrap_or_else(|e| e.into_inner()).as_ref()) {
+                    n.vol = old.vol;
+                }
+            }
+            let changed = {
+                let old = NOW.lock().unwrap_or_else(|e| e.into_inner());
+                let key = |n: &Option<Now>| n.as_ref().map(|n| (n.title.clone(), n.artist.clone(), n.playing, n.shuffle, n.repeat, n.vol, n.app.clone()));
+                key(&old) != key(&now)
+            };
+            if changed && native() {
+                crate::native::redraw_soft();
+            }
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Ordering::Relaxed) {
                 crate::log(&format!("MediaPlayer: first report understood: {}", now.is_some()));
@@ -463,7 +479,8 @@ unsafe fn place(h: Hwnd) {
     let owner = crate::dblclick::main_window();
     let panel = *PANEL.lock().unwrap_or_else(|e| e.into_inner());
     let mut r = [0i32; 4];
-    let show = crate::enabled("MediaPlayer")
+    let show = !native()
+        && crate::enabled("MediaPlayer")
         && now().is_some()
         && !owner.is_null()
         && IsIconic(owner) == 0
@@ -696,5 +713,525 @@ unsafe fn run_window() {
     while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
+    }
+}
+
+// ---- the card drawn by Discord itself, above the user panel (see lib.rs: page 201) ----
+
+/// Showing the volume control in place of the progress bar.
+static VOLUME_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Whether the card is drawn by Discord (the installer found where): then the separate window stays hidden.
+pub fn native() -> bool {
+    crate::host_child_available() && !crate::classic("MediaPlayer")
+}
+
+/// The panel's colour as GPUI's Hsla (for the cards drawn above it).
+pub fn panel_hsla() -> [f32; 4] {
+    crate::theme::panel_color().map(hsla).unwrap_or([0.0, 0.0, 0.1, 1.0])
+}
+
+/// A click on one of the card's buttons (from native::click).
+pub fn act(k: u8) {
+    let Some(n) = now() else { return };
+    let mut nn = n.clone();
+    match k {
+        0 => send("prev"),
+        1 => {
+            send("toggle");
+            nn.playing = !n.playing;
+            nn.pos = n.position();
+            nn.at = Some(Instant::now());
+        }
+        2 => send("next"),
+        3 => {
+            send("shuffle");
+            nn.shuffle = 1 - n.shuffle;
+        }
+        4 => {
+            send("repeat");
+            nn.repeat = (n.repeat + 1) % 3;
+        }
+        5 => open_app(&n),
+        6 => {
+            VOLUME_MODE.fetch_xor(true, Ordering::Relaxed);
+        }
+        7 | 8 => {
+            let v = if k == 8 { 100 } else { 0 };
+            send(&format!("vol {v}"));
+            nn.vol = v;
+        }
+        _ => {}
+    }
+    *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(nn);
+}
+
+/// The player as an element for the user panel's host, or None when nothing plays (or the plugin is off).
+pub fn native_card(ui: &mut crate::Ui) -> Option<crate::Out> {
+    use crate::native::{intern, media_icon_button};
+    use crate::F;
+    if !crate::enabled("MediaPlayer") || !native() {
+        return None;
+    }
+    let n = now()?;
+    let set = |ui: &mut crate::Ui, d: crate::Out, f: &dyn Fn(*mut u8)| unsafe { f(ui.style(d)) };
+    let card = ui.flex(true, 6.0);
+    ui.card(card, 1.0);
+    // opaque, in the panel's own colour (it sits over the channel list), as one more card of the panel
+    let bg = panel_hsla();
+    set(ui, card, &|st| unsafe {
+        *(st.add(0x158) as *mut [f32; 4]) = bg;
+        // joined to the panel: the card reaches 8px under the panel's own card (drawn after it, so on top), which
+        // fills in behind the panel's rounded top corners; the extra bottom padding keeps the controls clear of it
+        *(st.add(0x228) as *mut u64) = crate::px(-8.0); // margin-bottom
+        *(st.add(0x1a8) as *mut u64) = crate::px(20.0); // padding-bottom
+    });
+
+    // cover, title and artist, volume
+    let top = ui.flex(false, 10.0);
+    set(ui, top, &|st| unsafe { *st.add(0x279) = 4 });
+    let art = ui.flex(false, 0.0);
+    set(ui, art, &|st| unsafe {
+        *(st.add(0x1e8) as *mut u64) = crate::px(40.0);
+        *(st.add(0x1f0) as *mut u64) = crate::px(40.0);
+        for k in 0..4 {
+            *(st.add(0x130 + 8 * k) as *mut u64) = crate::px(4.0);
+        }
+        let bg = st.add(0x150);
+        std::ptr::write_bytes(bg, 0, 0x48);
+        *(bg.add(8) as *mut [f32; 4]) = [0.0, 0.0, 0.5, 0.25];
+        *(st.add(0xf8) as *mut u64) = 1; // flex_shrink: 0
+    });
+    // the cover, served to Discord's image loader by icons::asset; the grey box stays behind it while it loads
+    let art = match crate::icons::cover_path(&n.art, &format!("{}|{}|{}", n.art, n.title, n.artist)) {
+        Some(path) => {
+            let img = ui.image(path, 40.0, 4.0);
+            ui.child_any(art, img)
+        }
+        None => art,
+    };
+    let top = ui.map2(F::ChildDiv, top, art);
+    let app = if n.app.is_empty() { "your device" } else { n.app.as_str() };
+    let by = if n.artist.is_empty() { app.to_string() } else { format!("{} · {app}", clip(&n.artist, 22)) };
+    let (t, a) = (ui.text(intern(&clip(&n.title, 28))), ui.text(intern(&by)));
+    let col = ui.map2(F::TextCol, t, a);
+    set(ui, col, &|st| unsafe {
+        *(st.add(0x1e8) as *mut u64) = 3; // width: auto
+        *(st.add(0xf0) as *mut u64) = 0x3f80_0000_0000_0001; // flex_grow: 1
+    });
+    let top = ui.map2(F::ChildDiv, top, col);
+    let open = media_icon_button(ui, "phoxis-media-open", crate::icons::OPEN_ICON, 5); // shows the app
+    let top = ui.map2(F::ChildButton, top, open);
+    let card = ui.map2(F::ChildDiv, card, top);
+
+    // progress (or volume) bar with the time (or percent)
+    let volume = VOLUME_MODE.load(Ordering::Relaxed) && n.vol >= 0;
+    let drag = DRAG.load(Ordering::Relaxed);
+    let preview = f32::from_bits(DRAG_AT.load(Ordering::Relaxed));
+    let frac = if drag != 0 {
+        preview // the bar follows the mouse while dragged
+    } else if volume {
+        n.vol as f32 / 100.0
+    } else if drag == BAR_SEEK {
+        preview
+    } else if n.dur > 0 {
+        n.position() as f32 / n.dur as f32
+    } else {
+        0.0
+    };
+    let mut row = ui.flex(false, 8.0);
+    set(ui, row, &|st| unsafe { *st.add(0x279) = 4 });
+    // Apple Music's volume: a quiet speaker, the line, a loud speaker (clicks: silent / full)
+    if volume {
+        let low = media_icon_button(ui, "phoxis-media-vol-low", crate::icons::volume_icon(0), 7);
+        row = ui.map2(F::ChildButton, row, low);
+    }
+    let b = bar(ui, if volume { BAR_VOLUME } else { BAR_SEEK }, frac);
+    row = ui.map2(F::ChildDiv, row, b);
+    if volume {
+        let high = media_icon_button(ui, "phoxis-media-vol-high", crate::icons::volume_icon(100), 8);
+        row = ui.map2(F::ChildButton, row, high);
+    }
+    let shown_pos = if drag == BAR_SEEK { (preview * n.dur as f32) as i64 } else { n.position() };
+    // the time keeps a fixed width, so the bar doesn't move as the digits change; the volume line has no number
+    if !volume {
+        let time = format!("{} / {}", fmt_time(shown_pos), fmt_time(n.dur));
+        let t = ui.text(intern(&time));
+        let t = ui.map(F::Body, t);
+        let holder = ui.flex(false, 0.0);
+        set(ui, holder, &|st| unsafe {
+            *(st.add(0x1e8) as *mut u64) = crate::px(if n.dur >= 600_000 { 86.0 } else { 70.0 });
+            *(st.add(0xf8) as *mut u64) = 1; // flex_shrink: 0
+        });
+        let holder = ui.map2(F::ChildText, holder, t);
+        row = ui.map2(F::ChildDiv, row, holder);
+    }
+    let card = ui.map2(F::ChildDiv, card, row);
+
+    // controls, and the app's button
+    let mut controls = ui.flex(false, 2.0);
+    set(ui, controls, &|st| unsafe { *st.add(0x279) = 4 });
+    let buttons: [(&'static str, &str, u8, bool); 5] = [
+        ("phoxis-media-shuffle", crate::icons::SHUFFLE_ICON, 3, n.shuffle >= 0),
+        ("phoxis-media-prev", crate::icons::PREVIOUS_ICON, 0, true),
+        ("phoxis-media-play", if n.playing { crate::icons::PAUSE_ICON } else { crate::icons::PLAY_ICON }, 1, true),
+        ("phoxis-media-next", crate::icons::NEXT_ICON, 2, true),
+        ("phoxis-media-repeat", if n.repeat == 1 { crate::icons::REPEAT_ONE_ICON } else { crate::icons::REPEAT_ICON }, 4, n.repeat >= 0),
+    ];
+    for (id, icon, k, shown) in buttons {
+        if shown {
+            let b = media_icon_button(ui, id, icon, k);
+            let active = (k == 3 && n.shuffle == 1) || (k == 4 && n.repeat > 0);
+            if active {
+                unsafe { *b.add(0x32c) = 1 }; // variant Secondary: a neutral box (Active is Discord's green)
+            }
+            controls = ui.map2(F::ChildButton, controls, b);
+        }
+    }
+    if n.vol >= 0 {
+        let spacer = ui.flex(false, 0.0);
+        set(ui, spacer, &|st| unsafe {
+            *(st.add(0x1e8) as *mut u64) = 3;
+            *(st.add(0xf0) as *mut u64) = 0x3f80_0000_0000_0001;
+        });
+        controls = ui.map2(F::ChildDiv, controls, spacer);
+        let v = media_icon_button(ui, "phoxis-media-volume", crate::icons::volume_icon(n.vol), 6);
+        if VOLUME_MODE.load(Ordering::Relaxed) {
+            unsafe { *v.add(0x32c) = 1 };
+        }
+        controls = ui.map2(F::ChildButton, controls, v);
+    }
+    let card = ui.map2(F::ChildDiv, card, controls);
+    Some(ui.map(F::AnyEl, card))
+}
+
+/// `s` cut to `n` characters with an ellipsis (the card shows one line each).
+fn clip(s: &str, n: usize) -> String {
+    if s.chars().count() <= n { s.to_string() } else { format!("{}…", s.chars().take(n - 1).collect::<String>().trim_end()) }
+}
+
+/// A screen colour (0x00BBGGRR) as GPUI's Hsla.
+fn hsla(c: u32) -> [f32; 4] {
+    let (r, g, b) = ((c & 0xff) as f32 / 255.0, (c >> 8 & 0xff) as f32 / 255.0, (c >> 16 & 0xff) as f32 / 255.0);
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let l = (max + min) / 2.0;
+    let d = max - min;
+    if d == 0.0 {
+        return [0.0, 0.0, l, 1.0];
+    }
+    let s = d / (1.0 - (2.0 * l - 1.0).abs());
+    let h6 = if max == r { ((g - b) / d).rem_euclid(6.0) } else if max == g { (b - r) / d + 2.0 } else { (r - g) / d + 4.0 };
+    [h6 / 6.0, s, l, 1.0]
+}
+
+#[cfg(test)]
+#[test]
+fn rubber_band() {
+    assert_eq!(rubber(0.0), 0.0);
+    assert!(rubber(40.0) > 6.9 && rubber(40.0) < 7.1);
+    assert!(rubber(-1000.0) > -14.0 && rubber(-1000.0) < -13.0);
+}
+
+#[cfg(test)]
+#[test]
+fn colours_and_clipping() {
+    let red = hsla(0x0000_00ff);
+    assert!((red[0] - 0.0).abs() < 0.01 && (red[1] - 1.0).abs() < 0.01 && (red[2] - 0.5).abs() < 0.01);
+    let blue = hsla(0x00ff_0000);
+    let pinkish = hsla(0x0080_80ff); // r 255, g 128, b 128: hue 0
+    assert!(pinkish[0].abs() < 0.01);
+    let orange = hsla(0x0000_80ff); // r 255, g 128: hue 30 degrees
+    assert!((orange[0] - 30.0 / 360.0).abs() < 0.01);
+    assert!((blue[0] - 2.0 / 3.0).abs() < 0.01);
+    assert_eq!(clip("abcdef", 4), "abc…");
+    assert_eq!(clip("abc", 4), "abc");
+}
+
+// ---- the card's bars (progress, volume): followed in Discord's window procedure, drawn like iOS's ----
+//
+// Each bar holds a GPUI canvas whose prepaint closure records the bar's bounds every frame, so a press, drag or
+// release in Discord's window can be placed on it. At rest a bar is a thin, dim line; while pressed it grows thicker
+// and a little wider with a white fill, animated over ~150 ms (and back on release).
+
+const BAR_SEEK: u8 = 1;
+const BAR_VOLUME: u8 = 2;
+/// The bar being dragged (0: none).
+static DRAG: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// Where a drag is, 0..1 (f32 bits).
+static DRAG_AT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// How pressed each bar looks, 0..1 (f32 bits): animated toward 1 while dragged, 0 otherwise.
+static GROW: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+/// How far each bar is stretched past an edge, in px (f32 bits): negative left, positive right.
+static STRETCH: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+
+/// The rubber band's stretch for dragging `over` px past an edge: grows ever slower, up to 14px.
+fn rubber(over: f32) -> f32 {
+    let s = 14.0 * (1.0 - 1.0 / (1.0 + over.abs() / 40.0));
+    s.copysign(over)
+}
+
+/// The bars' bounds in Discord's window (logical px: x, y, w, h), from their canvases.
+static BARS: Mutex<[Option<[f32; 4]>; 2]> = Mutex::new([None, None]);
+
+extern "C" fn seek_bounds(_: *mut u8, b: *const [f32; 4], _w: *mut c_void, _a: *mut c_void) {
+    BARS.lock().unwrap_or_else(|e| e.into_inner())[0] = Some(unsafe { *b });
+}
+extern "C" fn volume_bounds(_: *mut u8, b: *const [f32; 4], _w: *mut c_void, _a: *mut c_void) {
+    BARS.lock().unwrap_or_else(|e| e.into_inner())[1] = Some(unsafe { *b });
+}
+static SEEK_BOUNDS: crate::FnOnceVtable = crate::FnOnceVtable { drop: 0, size: 0, align: 1, call: seek_bounds };
+static VOLUME_BOUNDS: crate::FnOnceVtable = crate::FnOnceVtable { drop: 0, size: 0, align: 1, call: volume_bounds };
+
+/// A bar: an invisible hit area holding the line and its fill, sized by how pressed it is (`which`: BAR_*).
+fn bar(ui: &mut crate::Ui, which: u8, frac: f32) -> crate::Out {
+    use crate::F;
+    let g = f32::from_bits(GROW[(which - 1) as usize].load(Ordering::Relaxed));
+    let set = |ui: &mut crate::Ui, d: crate::Out, f: &dyn Fn(*mut u8)| unsafe { f(ui.style(d)) };
+    let outer = ui.flex(false, 0.0);
+    set(ui, outer, &|st| unsafe {
+        *(st.add(0x1e8) as *mut u64) = 3; // width: auto, growing
+        *(st.add(0xf0) as *mut u64) = 0x3f80_0000_0000_0001;
+        *(st.add(0x1f0) as *mut u64) = crate::px(16.0);
+        *st.add(0x279) = 4; // align_items: Center
+    });
+    let h = 4.0 + 6.0 * g; // 4px at rest, 10px pressed
+    let track = ui.flex(false, 0.0);
+    set(ui, track, &|st| unsafe {
+        *(st.add(0x1e8) as *mut u64) = (1f32.to_bits() as u64) << 32 | 2;
+        *(st.add(0x1f0) as *mut u64) = crate::px(h);
+        // stretched when dragged past the right end (iOS's rubber band); the left end stays put
+        let stretch = f32::from_bits(STRETCH[(which - 1) as usize].load(Ordering::Relaxed));
+        *(st.add(0x220) as *mut u64) = crate::px(-stretch.max(0.0)); // margin-right: stretched past the right end
+        for k in 0..4 {
+            *(st.add(0x130 + 8 * k) as *mut u64) = crate::px(h / 2.0);
+        }
+        let bg = st.add(0x150);
+        std::ptr::write_bytes(bg, 0, 0x48);
+        *(bg.add(8) as *mut [f32; 4]) = [0.0, 0.0, 0.5, 0.3 + 0.1 * g];
+    });
+    let fill = ui.flex(false, 0.0);
+    set(ui, fill, &|st| unsafe {
+        *(st.add(0x1e8) as *mut u64) = (frac.clamp(0.0, 1.0).to_bits() as u64) << 32 | 2;
+        *(st.add(0x1f0) as *mut u64) = (1f32.to_bits() as u64) << 32 | 2;
+        for k in 0..4 {
+            *(st.add(0x130 + 8 * k) as *mut u64) = crate::px(h / 2.0);
+        }
+        let bg = st.add(0x150);
+        std::ptr::write_bytes(bg, 0, 0x48);
+        *(bg.add(8) as *mut [f32; 4]) = [0.0, 0.0, 0.78 + 0.22 * g, 0.75 + 0.25 * g];
+    });
+    let track = ui.map2(F::ChildDiv, track, fill);
+    let outer = ui.map2(F::ChildDiv, outer, track);
+    let c = ui.canvas(if which == BAR_SEEK { &SEEK_BOUNDS } else { &VOLUME_BOUNDS });
+    let outer = ui.child_any(outer, c);
+    // an invisible button over it: the hand cursor, and a hover Discord redraws on (native::redraw relies on that)
+    let cover = ui.flex(false, 0.0);
+    set(ui, cover, &|st| unsafe {
+        *st.add(0x275) = 1; // position: Absolute
+        for k in 0..4 {
+            *(st.add(0x1c8 + 8 * k) as *mut u64) = crate::px(0.0);
+        }
+        for o in [0x1e8, 0x1f0] {
+            *(st.add(o) as *mut u64) = (1f32.to_bits() as u64) << 32 | 2;
+        }
+        *st.add(0x270) = 2; // overflow: Hidden (the spaces would run past it)
+        *st.add(0x271) = 2;
+        *(st.add(0x100) as *mut u64) = 1; // opacity: Some(0.0)
+    });
+    let id = if which == BAR_SEEK { "phoxis-media-seekbar" } else { "phoxis-media-volbar" };
+    // a label of spaces makes the button as wide as the bar; opacity 0 hides it (and its hover box) but keeps the hits
+    let b = crate::native::media_button(ui, id, crate::SPACES, 99);
+    unsafe { *b.add(0x32c) = 9 }; // variant ColorMix: transparent
+    let cover = ui.map2(F::ChildButton, cover, b);
+    ui.map2(F::ChildDiv, outer, cover)
+}
+
+/// Redraws Discord by nudging its idea of the mouse on and off bar `k`'s hit area (wherever the real mouse is).
+fn redraw_bar(k: usize) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn ClientToScreen(h: Hwnd, p: *mut [i32; 2]) -> i32;
+    }
+    let owner = crate::dblclick::main_window();
+    let Some(r) = BARS.lock().unwrap_or_else(|e| e.into_inner())[k] else { return crate::native::redraw() };
+    let scale = unsafe { GetDpiForWindow(owner) }.max(96) as f32 / 96.0;
+    // on: the bar's middle; off: just past its right end (beside it, so a held button drags over nothing else)
+    let mut on = [((r[0] + r[2] / 2.0) * scale) as i32, ((r[1] + r[3] / 2.0) * scale) as i32];
+    let mut off = [((r[0] + r[2] + 4.0) * scale) as i32, on[1]];
+    unsafe {
+        ClientToScreen(owner, &mut on);
+        ClientToScreen(owner, &mut off);
+    }
+    crate::filterbar::poke_between(on, off);
+}
+
+/// Whether a bar is being dragged (the cursor stays the hand meanwhile).
+pub fn dragging() -> bool {
+    DRAG.load(Ordering::Relaxed) != 0
+}
+
+/// Animates bar `k`'s pressed look toward `to` (0 or 1) over ~150 ms, redrawing each step.
+fn animate(k: usize, to: f32) {
+    static GEN: [std::sync::atomic::AtomicU32; 2] = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+    let gen = GEN[k].fetch_add(1, Ordering::Relaxed) + 1;
+    std::thread::spawn(move || {
+        for _ in 0..10 {
+            if GEN[k].load(Ordering::Relaxed) != gen {
+                return; // a newer animation took over
+            }
+            let g = f32::from_bits(GROW[k].load(Ordering::Relaxed));
+            let next = if to > g { (g + 0.15).min(to) } else { (g - 0.15).max(to) };
+            GROW[k].store(next.to_bits(), Ordering::Relaxed);
+            let st = f32::from_bits(STRETCH[k].load(Ordering::Relaxed));
+            let st = if to == 0.0 { st * 0.5 } else { st }; // released: spring back
+            STRETCH[k].store((if st.abs() < 0.3 { 0.0 } else { st }).to_bits(), Ordering::Relaxed);
+            redraw_bar(k);
+            if next == to && (to != 0.0 || st.abs() < 0.3) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    });
+}
+
+/// When a volume drag ended: the app's volume reports are ignored for 1.5 s after it.
+static VOL_HOLD: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Ends a drag where it is: a seek goes to the place shown.
+fn release() {
+    let drag = DRAG.swap(0, Ordering::Relaxed);
+    if drag == 0 {
+        return;
+    }
+    animate((drag - 1) as usize, 0.0);
+    if drag == BAR_VOLUME {
+        if let Some(n) = now() {
+            let v = (f32::from_bits(DRAG_AT.load(Ordering::Relaxed)) * 100.0).round() as i32;
+            send(&format!("vol {v}"));
+            *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Now { vol: v, ..n });
+            // the app's reports lag behind: keep showing this volume for a moment
+            *VOL_HOLD.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        }
+    }
+    if drag == BAR_SEEK {
+        if let Some(n) = now() {
+            let ms = (f32::from_bits(DRAG_AT.load(Ordering::Relaxed)) * n.dur as f32) as i64;
+            send(&format!("seek {ms}"));
+            *NOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(Now { pos: ms, at: Some(Instant::now()), ..n });
+        }
+    }
+    redraw_bar((drag - 1) as usize);
+}
+
+/// While a drag lasts: a button released outside Discord's window never reaches it, so the button is watched and the
+/// drag ends when it is up.
+fn watch_release() {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(k: i32) -> i16;
+    }
+    std::thread::spawn(|| {
+        while DRAG.load(Ordering::Relaxed) != 0 {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            if unsafe { GetAsyncKeyState(1) } >= 0 {
+                // VK_LBUTTON up (the high bit is clear); Discord's own button-up may have done this already
+                release();
+            }
+        }
+    });
+}
+
+/// Discord's mouse messages (0x200 move, 0x201 down, 0x202 up): pressing and dragging the bars. Never swallows them.
+pub fn mouse(msg: u32) {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetCursorPos(p: *mut [i32; 2]) -> i32;
+        fn ScreenToClient(h: Hwnd, p: *mut [i32; 2]) -> i32;
+    }
+    let owner = crate::dblclick::main_window();
+    let mut p = [0i32; 2];
+    if owner.is_null() || unsafe { GetCursorPos(&mut p) } == 0 || unsafe { ScreenToClient(owner, &mut p) } == 0 {
+        return;
+    }
+    let scale = unsafe { GetDpiForWindow(owner) }.max(96) as f32 / 96.0;
+    let (x, y) = (p[0] as f32 / scale, p[1] as f32 / scale);
+    let shown = if VOLUME_MODE.load(Ordering::Relaxed) { BAR_VOLUME } else { BAR_SEEK };
+    let Some(r) = BARS.lock().unwrap_or_else(|e| e.into_inner())[(shown - 1) as usize] else { return };
+    let inside = x >= r[0] && x < r[0] + r[2] && y >= r[1] && y < r[1] + r[3];
+    let at = ((x - r[0]) / r[2].max(1.0)).clamp(0.0, 1.0);
+    let drag = DRAG.load(Ordering::Relaxed);
+    match msg {
+        0x0201 if inside && drag == 0 => {
+            DRAG.store(shown, Ordering::Relaxed);
+            animate((shown - 1) as usize, 1.0);
+            watch_release();
+        }
+        0x0202 if drag != 0 => return release(),
+        _ => {}
+    }
+    let dragging = DRAG.load(Ordering::Relaxed);
+    if dragging == 0 {
+        return;
+    }
+    let over = if x > r[0] + r[2] { x - r[0] - r[2] } else { 0.0 };
+    STRETCH[(dragging - 1) as usize].store(rubber(over).to_bits(), Ordering::Relaxed);
+    let old = f32::from_bits(DRAG_AT.swap(at.to_bits(), Ordering::Relaxed));
+    if (old - at).abs() > 0.003 || msg == 0x0201 || over != 0.0 {
+        if dragging == BAR_VOLUME {
+            // the app follows along (the line itself shows the drag, not the app's reports)
+            static SENT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+            let v = (at * 100.0).round() as i32;
+            if SENT.swap(v, Ordering::Relaxed) != v {
+                send(&format!("vol {v}"));
+            }
+        }
+        redraw_bar((dragging - 1) as usize);
+    }
+}
+
+// ---- the cursor while dragging a bar ----
+//
+// The redraws above nudge Discord's idea of the mouse on and off the bar, and Discord sets the cursor to match each
+// time: the cursor would flicker between the hand and the arrow. While a bar is dragged, Discord's SetCursor calls
+// (its import entry is pointed at `set_cursor`) all get the hand.
+
+static REAL_SET_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+extern "system" fn set_cursor(c: *mut c_void) -> *mut c_void {
+    #[link(name = "user32")]
+    extern "system" {
+        fn LoadCursorW(inst: *mut c_void, name: *const u16) -> *mut c_void;
+    }
+    let real: extern "system" fn(*mut c_void) -> *mut c_void =
+        unsafe { std::mem::transmute(REAL_SET_CURSOR.load(Ordering::Relaxed)) };
+    if DRAG.load(Ordering::Relaxed) != 0 || crate::native::dragging() {
+        return real(unsafe { LoadCursorW(std::ptr::null_mut(), 32649 as *const u16) }); // IDC_HAND
+    }
+    real(c)
+}
+
+/// Points Discord's import of user32!SetCursor at `set_cursor`.
+pub fn hook_cursor() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(n: *const u16) -> *mut c_void;
+        fn GetProcAddress(m: *mut c_void, n: *const u8) -> usize;
+    }
+    unsafe {
+        let user32 = GetModuleHandleW(w("user32.dll").as_ptr());
+        let real = GetProcAddress(user32, b"SetCursor\0".as_ptr());
+        let Some((rdata, len)) = crate::section(b".rdata\0\0") else { return };
+        if real == 0 {
+            return;
+        }
+        // the import address table holds the real address: find it in .rdata
+        for at in (rdata..rdata + len - 8).step_by(8) {
+            if *(at as *const usize) == real {
+                REAL_SET_CURSOR.store(real, Ordering::Relaxed);
+                crate::write_mem(at, &(set_cursor as extern "system" fn(*mut c_void) -> *mut c_void as usize).to_le_bytes());
+                return;
+            }
+        }
+        crate::log("MediaPlayer: Discord's SetCursor import not found; the cursor may flicker while dragging");
     }
 }

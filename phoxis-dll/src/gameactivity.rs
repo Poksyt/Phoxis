@@ -41,35 +41,13 @@ pub fn knows_place() -> bool {
     hit(p).is_some()
 }
 
-/// Whether Discord's theme is light, read off the screen just below the mic button (Discord has many themes and
-/// gradients; this is the colour actually behind the panel). Rechecked every 2 seconds.
+/// The mic button's place on screen, once known.
+pub fn mute_rect() -> Option<[i32; 4]> {
+    MUTE.lock().unwrap_or_else(|e| e.into_inner()).map(|m| m.0)
+}
+
 fn light_theme() -> bool {
-    #[link(name = "user32")]
-    extern "system" {
-        fn GetDC(h: *mut c_void) -> *mut c_void;
-        fn ReleaseDC(h: *mut c_void, dc: *mut c_void) -> i32;
-    }
-    #[link(name = "gdi32")]
-    extern "system" {
-        fn GetPixel(dc: *mut c_void, x: i32, y: i32) -> u32;
-    }
-    static LAST: std::sync::Mutex<Option<(bool, std::time::Instant)>> = std::sync::Mutex::new(None);
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((light, at)) = *last {
-        if at.elapsed().as_secs() < 2 {
-            return light;
-        }
-    }
-    let Some((r, _)) = *MUTE.lock().unwrap_or_else(|e| e.into_inner()) else { return false };
-    let c = unsafe {
-        let dc = GetDC(std::ptr::null_mut());
-        let c = GetPixel(dc, r[0] + r[2] / 2, r[1] + r[3] + 4);
-        ReleaseDC(std::ptr::null_mut(), dc);
-        c
-    };
-    let light = c != 0xffff_ffff && (c & 0xff) * 299 + (c >> 8 & 0xff) * 587 + (c >> 16 & 0xff) * 114 > 128_000;
-    *last = Some((light, std::time::Instant::now()));
-    light
+    crate::theme::light()
 }
 
 pub fn set_mute_rect(r: [i32; 4]) {

@@ -28,7 +28,10 @@ pub const RELATIONSHIP_ADD: usize = 10;
 pub const CHANNEL_CREATE: usize = 11;
 pub const CHANNEL_DELETE: usize = 12;
 pub const CHANNEL_RECIPIENT_REMOVE: usize = 13;
-const EVENTS: usize = 14;
+/// USER_SETTINGS_PROTO_UPDATE, handled in two places (the installer numbers them 14 and 15)
+pub const SETTINGS_A: usize = 14;
+pub const SETTINGS_B: usize = 15;
+const EVENTS: usize = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -70,6 +73,10 @@ extern "C" fn wrapper<const E: usize>(out: *mut u64, state: *mut c_void, ev: *co
             }
         }
     };
+    if E == SETTINGS_A || E == SETTINGS_B {
+        crate::theme::settings_changed(); // the theme may have changed
+        return call(E, ev);
+    }
     if E == MESSAGE_CREATE || E == MESSAGE_UPDATE || E == MESSAGE_DELETE {
         let pending: Vec<(usize, String)> = std::mem::take(&mut *PENDING.lock().unwrap_or_else(|e| e.into_inner()));
         for (e, j) in &pending {
@@ -116,7 +123,7 @@ extern "C" fn wrapper<const E: usize>(out: *mut u64, state: *mut c_void, ev: *co
 
 const WRAPPERS: [Handler; EVENTS] =
     [wrapper::<0>, wrapper::<1>, wrapper::<2>, wrapper::<3>, wrapper::<4>, wrapper::<5>, wrapper::<6>, wrapper::<7>, wrapper::<8>, wrapper::<9>,
-     wrapper::<10>, wrapper::<11>, wrapper::<12>, wrapper::<13>];
+     wrapper::<10>, wrapper::<11>, wrapper::<12>, wrapper::<13>, wrapper::<14>, wrapper::<15>];
 
 // ---- MessageLogger: deleted messages stay (in red), edits keep their old text (in gray) ----
 
@@ -156,7 +163,9 @@ fn load_log() -> Log {
     for line in std::fs::read_to_string(log_path()).unwrap_or_default().lines() {
         let (Some(author), Some(m)) = (json::str_field(line, "a"), json::object(line, "m")) else { continue };
         let Some(id) = json::str_field(m, "id") else { continue };
-        let history = json::field_array_strings(line, "h");
+        // old versions from before the restart only with "Keep after restart"; the message itself always, so its
+        // next edit or delete is still logged
+        let history = if opt("keepAfterRestart", false) { json::field_array_strings(line, "h") } else { vec![] };
         if l.map.insert(id.clone(), Logged { json: m.to_string(), author, history }).is_none() {
             l.order.push_back(id);
         }
@@ -203,6 +212,44 @@ fn listed(key: &str, id: Option<&str>) -> bool {
 pub fn strip_history(content: &str) -> Option<String> {
     let is_old = |l: &str| l.starts_with("-# ") && l.ends_with(" (edited)");
     content.lines().any(is_old).then(|| content.lines().filter(|l| !is_old(l)).collect::<Vec<_>>().join("\n"))
+}
+
+/// Discord's `edit_text(out: &mut String, message)`: the message's text for its edit box.
+static EDIT_TEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// The edit box starts from the shown text: MessageLogger's old-version lines are taken out of it first.
+extern "C" fn edit_text_hook(out: *mut [usize; 3], message: usize) -> *mut [usize; 3] {
+    let f: extern "C" fn(*mut [usize; 3], usize) -> *mut [usize; 3] = unsafe { std::mem::transmute(EDIT_TEXT.load(Ordering::Relaxed)) };
+    let r = f(out, message);
+    if crate::enabled("MessageLogger") {
+        unsafe {
+            let [_cap, ptr, len] = *out; // Rust's String: capacity, pointer, length
+            let text = std::str::from_utf8(std::slice::from_raw_parts(ptr as *const u8, len));
+            if let Some(clean) = text.ok().and_then(strip_history).filter(|c| c.len() <= len) {
+                // shorter: it fits the same buffer
+                std::ptr::copy(clean.as_ptr(), ptr as *mut u8, clean.len());
+                (*out)[2] = clean.len();
+            }
+        }
+    }
+    r
+}
+
+/// Points the edit box's `call edit_text` at `edit_text_hook`.
+pub fn install_edit_text(call_site: usize, target: usize) {
+    unsafe {
+        if call_site == 0 || *(call_site as *const u8) != 0xe8 {
+            crate::log("MessageLogger: edit box changed; old versions show up when you edit");
+            return;
+        }
+        let Some(j) = crate::fakenitro::near_jump(edit_text_hook as *const () as usize) else { return };
+        let rel = j as i64 - (call_site as i64 + 5);
+        if rel.abs() >= 1 << 31 {
+            return;
+        }
+        EDIT_TEXT.store(target, Ordering::Relaxed);
+        crate::write_mem(call_site + 1, &(rel as i32).to_le_bytes());
+    }
 }
 
 fn with_history(text: &str, history: &[String]) -> String {

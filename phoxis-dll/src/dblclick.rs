@@ -21,6 +21,15 @@ extern "system" {
     fn GetMessageTime() -> i32;
     fn GetWindowRect(hwnd: *mut c_void, r: *mut [i32; 4]) -> i32;
     fn PostMessageW(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> i32;
+    fn SetWindowsHookExW(id: i32, f: extern "system" fn(i32, usize, isize) -> isize, m: *mut c_void, thread: u32) -> *mut c_void;
+    fn CallNextHookEx(h: *mut c_void, code: i32, w: usize, l: isize) -> isize;
+}
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleExW(flags: u32, name: *const u16, m: *mut *mut c_void) -> i32;
+    fn GetCurrentThreadId() -> u32;
+    fn SetCursor(c: *mut c_void) -> *mut c_void;
+    fn LoadCursorW(inst: *mut c_void, name: *const u16) -> *mut c_void;
 }
 
 const GWLP_WNDPROC: i32 = -4;
@@ -50,6 +59,12 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       # where the mic button is, for GameActivityToggle's button left of it
       $m = [Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$p[1]).FindFirst('Descendants', $mute)
       if ($m) { $r = $m.Current.BoundingRectangle; [Console]::Out.WriteLine("rect $([int]$r.X) $([int]$r.Y) $([int]$r.Width) $([int]$r.Height)"); [Console]::Out.Flush() }
+      continue
+    }
+    if ($p[0] -eq 'nameat') {
+      # the Settings sidebar item at a point (to tell a click on "Plugins")
+      $e = [Windows.Automation.AutomationElement]::FromPoint((New-Object Windows.Point([double]$p[1], [double]$p[2])))
+      for ($i = 0; $e -and $i -lt 4; $i++) { if ($e.Current.Name -eq 'Plugins') { [Console]::Out.WriteLine('nameat Plugins'); [Console]::Out.Flush(); break }; $e = $walk.GetParent($e) }
       continue
     }
     if ($p[0] -eq 'panel') {
@@ -124,6 +139,8 @@ fn helper() -> &'static Mutex<Sender<String>> {
                         if line == "gat" {
                             // Discord's own code must run on its UI thread: let the window procedure do it
                             unsafe { PostMessageW(main_window(), crate::gameactivity::WM_TOGGLE, 0, 0) };
+                        } else if line == "nameat Plugins" {
+                            crate::native::back_to_list();
                         } else if let Some(r) = line.strip_prefix("panel ") {
                             let v: Vec<i32> = r.split(' ').filter_map(|x| x.parse().ok()).collect();
                             if let [ax, ay, aw, ah, sx, sy, sw, sh, my, vis] = v[..] {
@@ -149,12 +166,36 @@ fn helper() -> &'static Mutex<Sender<String>> {
 }
 
 extern "system" fn wndproc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize {
-    if crate::filterbar::key(msg, w) {
+    // Discord's message loop acts on some keys (Escape, Ctrl+letters) before they reach this procedure: a hook on its
+    // UI thread sees every message as it is taken from the queue. Installed from here, the UI thread: a hook goes
+    // away with the thread that set it.
+    static HOOKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !HOOKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        let mut module = std::ptr::null_mut();
+        // the hook procedure is in phoxis.dll: Windows wants that module's handle
+        unsafe { GetModuleHandleExW(6, get_message as *const u16, &mut module) }; // FROM_ADDRESS | UNCHANGED_REFCOUNT
+        if unsafe { SetWindowsHookExW(3, get_message, module, GetCurrentThreadId()) }.is_null() { // WH_GETMESSAGE
+            crate::log("keyboard hook: not installed; Phoxis text fields won't get Escape or Ctrl keys");
+        }
+    }
+    // keyboard messages reach the text fields through `get_message`; clicks still come this way
+    let keys = (0x0100..=0x0109).contains(&msg);
+    if !keys && (crate::native::key(msg, w) || crate::filterbar::key(msg, w)) {
         return 0;
     }
     if msg == crate::gameactivity::WM_TOGGLE {
         crate::gameactivity::toggle(std::ptr::null_mut(), std::ptr::null_mut());
         return 0;
+    }
+    if matches!(msg, 0x0200 | 0x0201 | 0x0202) {
+        crate::popup::player::mouse(msg);
+        crate::native::mouse(msg);
+    }
+    if msg == 0x0202 && crate::native::OPEN.load(std::sync::atomic::Ordering::Relaxed) != usize::MAX {
+        // a plugin's settings are showing: a click on "Plugins" in the sidebar goes back to the list
+        let mut p = [0i32; 2];
+        unsafe { GetCursorPos(&mut p) };
+        ask(&format!("nameat {} {}", p[0], p[1]));
     }
     if matches!(msg, 0x0200 | 0x0201 | 0x0202) && crate::gameactivity::on_mouse(hwnd, msg) {
         crate::gameactivity::toggle(std::ptr::null_mut(), std::ptr::null_mut());
@@ -181,11 +222,35 @@ extern "system" fn wndproc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> i
             *last = (now, pos);
         }
     }
+    if msg == 0x0020 && (crate::popup::player::dragging() || crate::native::dragging()) {
+        // WM_SETCURSOR: Windows would put the arrow back between Discord's own cursor updates
+        unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), 32649 as *const u16)) }; // IDC_HAND
+        return 1;
+    }
     let r = unsafe { CallWindowProcW(*PREV.get().unwrap(), hwnd, msg, w, l) };
     if matches!(msg, 0x0200 | 0x0020) {
         crate::gameactivity::cursor(); // WM_MOUSEMOVE, WM_SETCURSOR
     }
     r
+}
+
+/// WH_GETMESSAGE: each message Discord's UI thread takes off its queue, before Discord sees it. While a Phoxis text
+/// field (or the plugin search) is typed into, its keys go there, and Discord gets WM_NULL in their place.
+extern "system" fn get_message(code: i32, remove: usize, m: isize) -> isize {
+    #[repr(C)]
+    struct Msg {
+        hwnd: *mut c_void,
+        message: u32,
+        w: usize,
+        l: isize,
+    }
+    if code >= 0 && remove == 1 && m != 0 {
+        let msg = unsafe { &mut *(m as *mut Msg) };
+        if (0x0100..=0x0109).contains(&msg.message) && (crate::native::key(msg.message, msg.w) || crate::filterbar::key(msg.message, msg.w)) {
+            msg.message = 0; // WM_NULL: handled
+        }
+    }
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, remove, m) }
 }
 
 extern "system" fn find(hwnd: *mut c_void, out: isize) -> i32 {

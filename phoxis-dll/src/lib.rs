@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 
 mod backup;
+mod blockupdates;
 mod dblclick;
 mod emoji;
 pub(crate) mod filterbar;
@@ -22,6 +23,10 @@ pub(crate) mod frames;
 pub(crate) mod redtext;
 pub(crate) mod gateway;
 mod json;
+mod native;
+mod textedit;
+mod icons;
+mod theme;
 mod notify;
 mod popup;
 pub(crate) mod rpc;
@@ -47,9 +52,10 @@ enum F {
     CallIdle, VolToPos, VolScale, VolClamp,
     SciRoute, MetricsRoute, Dsn1, Dsn2, SciEvent, TrustLink, DangerExt,
     NodeNew, NodeStyle, IconChild, NodeId,
-    PrivacyCapture, PrivacySeen, PrivacySet,
+    PrivacyCapture, PrivacySeen, PrivacySet, HostChild, AssetSlot, ImageSource, Img, ImgAny,
+    StyleDefault, CanvasAny, DeferredAny, Anchored, AnchoredChild, AnchoredAny, EditTextCall, EditText,
 }
-const F_COUNT: usize = F::PrivacySet as usize + 1;
+const F_COUNT: usize = F::EditText as usize + 1;
 const GITHUB: &str = "https://github.com/Poksyt/Phoxis";
 const PAGE_PHOXIS: u8 = 22;
 const PAGE_BACKUP: u8 = 24;
@@ -279,8 +285,8 @@ pub(crate) enum Kind {
     Choice(&'static [(&'static str, &'static str)]),
     /// a dropdown whose items are found when the settings open (e.g. what is installed)
     ChoiceFn(fn() -> &'static [(&'static str, &'static str)]),
-    /// a slider: min, max, step (it sticks to the markers), default
-    Slider(f32, f32, f32, f32),
+    /// a slider: min, max, step (it sticks to the markers), default, the unit shown after the value
+    Slider(f32, f32, f32, f32, &'static str),
     /// a button that runs this
     Action(fn()),
 }
@@ -300,7 +306,7 @@ const PLUGINS: &[Plugin] = &[
         name: "CustomIdle",
         description: "Go idle after CustomIdle.minutes without input (default 10; 0 = never away).",
         apply: custom_idle,
-        options: &[opt("minutes", "Idle Timeout\nMinutes before Discord goes idle (0 to disable auto-idle)", Kind::Slider(0.0, 60.0, 5.0, 10.0))],
+        options: &[opt("minutes", "Idle after\nHow long without mouse or keyboard input before you show as Idle. 0 never goes idle", Kind::Slider(0.0, 60.0, 5.0, 10.0, " min"))],
     },
     Plugin {
         name: "IgnoreActivities",
@@ -312,7 +318,7 @@ const PLUGINS: &[Plugin] = &[
             opt("listening", "Hide Listening to", Kind::Toggle(false)),
             opt("watching", "Hide Watching", Kind::Toggle(false)),
             opt("competing", "Hide Competing in", Kind::Toggle(false)),
-            opt("names", "Also hide these, whatever their type", Kind::Text("e.g. Minecraft, Roblox")),
+            opt("names", "Hide by name\nActivities with these names are hidden whatever their type, separated by commas", Kind::Text("e.g. Minecraft, Roblox")),
         ],
     },
     Plugin {
@@ -334,12 +340,13 @@ const PLUGINS: &[Plugin] = &[
             opt("logDeletes", "Log deleted messages", Kind::Toggle(true)),
             opt("logEdits", "Log edited messages", Kind::Toggle(true)),
             opt("historyPosition", "Edit history\nWhere the old versions of an edited message go", Kind::Choice(&[("Above the message, oldest first", "above"), ("Below the message, newest first", "below")])),
-            opt("ignoreSelf", "Ignore yourself\nDon't keep your own deleted messages (your own edits are never logged)", Kind::Toggle(false)),
+            opt("keepAfterRestart", "Keep after restart\nShow edit history from before Discord restarted. Off: a restart starts it fresh", Kind::Toggle(false)),
+            opt("ignoreSelf", "Ignore yourself\nDon't log your own deleted and edited messages", Kind::Toggle(false)),
             opt("ignoreBots", "Ignore bots\nDon't log messages from bots", Kind::Toggle(false)),
             opt("ignoreWebhooks", "Ignore webhooks\nDon't log messages from webhooks", Kind::Toggle(false)),
             opt("ignoreUsers", "Ignore users\nUser IDs, separated by commas", Kind::Text("e.g. 123456789012345678, 234567890123456789")),
-            opt("ignoreChannels", "Ignore channels\nChannel IDs, separated by commas", Kind::Text("Channel IDs")),
-            opt("ignoreGuilds", "Ignore servers\nServer IDs, separated by commas", Kind::Text("Server IDs")),
+            opt("ignoreChannels", "Ignore channels\nChannel IDs, separated by commas (right-click a channel > Copy Channel ID)", Kind::Text("e.g. 123456789012345678")),
+            opt("ignoreGuilds", "Ignore servers\nServer IDs, separated by commas (right-click a server > Copy Server ID)", Kind::Text("e.g. 123456789012345678")),
         ],
     },
     Plugin {
@@ -347,6 +354,7 @@ const PLUGINS: &[Plugin] = &[
         description: "Notifies you when a friend removes you, or you are removed from a server or group DM (also while Discord was closed).",
         apply: no_op, options: &[
             opt("test", "Test notification\nShows what a removal notice looks like", Kind::Action(test_notice)),
+            opt("classic", "Classic window\nShow notices in a separate window, as before, instead of inside Discord", Kind::Toggle(false)),
         ],
     },
     Plugin {
@@ -359,11 +367,11 @@ const PLUGINS: &[Plugin] = &[
         description: "Reads out who joins, leaves or moves in your voice channel, and your own mute and deafen.",
         apply: no_op,
         options: &[
-            opt("voice", "Voice\nOne of the voices installed in Windows", Kind::ChoiceFn(vcnarrator::voices)),
-            opt("volume", "Volume\nNarrator volume", Kind::Slider(0.0, 1.0, 0.05, 1.0)),
-            opt("rate", "Rate\nNarrator speed, 1 is normal", Kind::Slider(0.1, 10.0, 0.1, 1.0)),
-            opt("sayOwnName", "Say own name\nSay your own name when it's you", Kind::Toggle(false)),
-            opt("latinOnly", "Latin only\nStrip non latin characters from names before saying them", Kind::Toggle(false)),
+            opt("voice", "Voice\nEvery voice installed in Windows, including the OneCore (Narrator) voices. Add more in Windows Settings > Time & language > Speech", Kind::ChoiceFn(vcnarrator::voices)),
+            opt("volume", "Volume\nHow loud the announcements are", Kind::Slider(0.0, 1.0, 0.05, 1.0, "")),
+            opt("rate", "Speed\nHow fast the voice talks, 1× is normal", Kind::Slider(0.5, 3.0, 0.1, 1.0, "×")),
+            opt("sayOwnName", "Say your own name\nSay your name when it's you who joins or leaves, instead of \"You\"", Kind::Toggle(false)),
+            opt("latinOnly", "Latin letters only\nLeave out emoji and other symbols from names, so the voice doesn't spell them out", Kind::Toggle(false)),
             opt("announceJoins", "Announce joins", Kind::Toggle(true)),
             opt("announceLeaves", "Announce leaves", Kind::Toggle(true)),
             opt("announceMoves", "Announce moves", Kind::Toggle(true)),
@@ -409,6 +417,12 @@ const PLUGINS: &[Plugin] = &[
         options: &[opt("allowBadgeTracking", "Allow badge tracking\nStill send the events needed for badges to track your progress (hours played, hours streamed)", Kind::Toggle(true))],
     },
     Plugin {
+        name: "BlockUpdates",
+        description: "Stops Discord from updating: no update arrow, and nothing gets installed when you restart. Turn it off to let Discord update again.",
+        apply: blockupdates::apply,
+        options: &[],
+    },
+    Plugin {
         name: "AlwaysTrust",
         description: "Removes the annoying untrusted domain and suspicious file popup.",
         apply: notrack::always_trust,
@@ -424,7 +438,7 @@ const PLUGINS: &[Plugin] = &[
         name: "VolumeBooster",
         description: "Allows you to set the user and stream volume above the default maximum.",
         apply: voice::volume,
-        options: &[opt("multiplier", "Volume multiplier\nThe sliders go up to 200% times this", Kind::Slider(1.0, 5.0, 0.5, 2.0))],
+        options: &[opt("max", "Maximum volume\nHow far the user volume and stream volume sliders go", Kind::Slider(200.0, 1000.0, 100.0, 400.0, "%"))],
     },
     Plugin {
         name: "CustomRPC",
@@ -432,13 +446,13 @@ const PLUGINS: &[Plugin] = &[
         apply: rpc::apply,
         options: &[
             opt("type", "Activity type", Kind::Choice(&[("Playing", "0"), ("Listening to", "2"), ("Watching", "3"), ("Competing in", "5")])),
-            opt("name", "Name", Kind::Text("What you are doing, e.g. Phoxis")),
-            opt("details", "Details", Kind::Text("First line under the name")),
-            opt("state", "State", Kind::Text("Second line")),
-            opt("largeImage", "Image", Kind::Text("Image link (https://...)")),
-            opt("largeText", "Image tooltip", Kind::Text("Shown when hovering the image")),
-            opt("elapsed", "Show how long it has been going", Kind::Toggle(false)),
-            opt("appId", "Application ID (advanced)", Kind::Text("Only if you made an app in the Developer Portal")),
+            opt("name", "Name\nThe activity's title: \"Playing ...\"", Kind::Text("e.g. Phoxis")),
+            opt("details", "Details\nThe first line under the name", Kind::Text("e.g. Making plugins")),
+            opt("state", "State\nThe second line", Kind::Text("e.g. In the code")),
+            opt("largeImage", "Image\nA link to a picture shown beside the activity", Kind::Text("https://...")),
+            opt("largeText", "Image tooltip\nShown when someone hovers the image", Kind::Text("e.g. Phoxis")),
+            opt("elapsed", "Show elapsed time\nCounts up from when Discord started", Kind::Toggle(false)),
+            opt("appId", "Application ID\nOnly if you made your own app in the Discord Developer Portal (its images can then be used)", Kind::Text("Optional")),
         ],
     },
 ];
@@ -531,6 +545,46 @@ pub(crate) unsafe fn click_at(slot: *mut u8, h: Handler) {
     *(slot.add(8) as *mut *const ClickVtable) = &CLICK_VTABLE;
 }
 
+/// The vtable of a Box<dyn FnOnce> without captured data: drop (none), size 0, align 1, call_once.
+#[repr(C)]
+pub(crate) struct FnOnceVtable {
+    pub drop: usize,
+    pub size: usize,
+    pub align: usize,
+    /// call_once(data, &bounds, window, app); paint gets a () more, which takes no register
+    pub call: extern "C" fn(*mut u8, *const [f32; 4], *mut c_void, *mut c_void),
+}
+
+extern "C" fn no_paint(_: *mut u8, _: *const [f32; 4], _: *mut c_void, _: *mut c_void) {}
+static NO_PAINT: FnOnceVtable = FnOnceVtable { drop: 0, size: 0, align: 1, call: no_paint };
+
+/// A click handler that does nothing: for buttons whose click closure is replaced by `click_id_at`.
+pub(crate) extern "C" fn no_click(_: *mut c_void, _: *mut c_void) {}
+
+#[repr(C)]
+struct IdClickVtable {
+    drop: usize,
+    size: usize,
+    align: usize,
+    call: [extern "C" fn(*const u64, *mut c_void, *mut c_void, *mut c_void); 3],
+}
+static ID_CLICK_VTABLE: IdClickVtable = IdClickVtable { drop: 0, size: 8, align: 8, call: [on_id_click; 3] };
+
+extern "C" fn on_id_click(id: *const u64, _event: *mut c_void, _window: *mut c_void, _cx: *mut c_void) {
+    native::click(unsafe { *id });
+}
+
+/// Like `click_at`, for a slot that already holds a closure from `on_click_of` (made by `Ui::button`): its Rc box is
+/// ours, so it is reused to carry `id` and pointed at native::click.
+pub(crate) unsafe fn click_id_at(slot: *mut u8, id: u64) {
+    let rc = *(slot as *const *mut u64);
+    if rc.is_null() {
+        return;
+    }
+    *rc.add(2) = id;
+    *(slot.add(8) as *mut *const IdClickVtable) = &ID_CLICK_VTABLE;
+}
+
 fn test_notice() {
     notify::show("Friend removed", "Example is no longer on your friends list.");
 }
@@ -540,6 +594,10 @@ fn no_op(_: bool) {}
 
 
 pub(crate) unsafe fn write_mem(addr: usize, bytes: &[u8]) {
+    // a feature the installer didn't find in this Discord has rva 0, so its address is the exe's header: skip it
+    if host().is_some_and(|h| addr < h.base + 0x1000) {
+        return;
+    }
     let mut old = 0;
     VirtualProtect(addr as *mut c_void, bytes.len(), 0x40, &mut old);
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, bytes.len());
@@ -651,6 +709,90 @@ impl Ui {
         }
         el
     }
+    /// An image (GPUI's img) as an element: `path` loads through Discord's asset lookup (see icons::asset), shown
+    /// `size` px square with rounded corners.
+    fn image(&mut self, path: &'static str, size: f32, radius: f32) -> Out {
+        let src = self.buf();
+        let img = self.buf();
+        let el = self.buf();
+        unsafe {
+            call!(F::ImageSource, fn(Out, *const u8, usize), src, path.as_ptr(), path.len());
+            call!(F::Img, fn(Out, Out), img, src);
+            let st = *(img.add(0x410) as *const *mut u8); // the image's style, as a div's
+            for o in [0x1e8, 0x1f0] {
+                *(st.add(o) as *mut u64) = px(size);
+            }
+            for k in 0..4 {
+                *(st.add(0x130 + 8 * k) as *mut u64) = px(radius);
+            }
+            call!(F::ImgAny, fn(Out, Out), el, img);
+        }
+        el
+    }
+    /// GPUI's canvas as an element, filling its parent (absolutely placed): it draws nothing, but `prepaint` is called
+    /// with the canvas's bounds (window coordinates, logical pixels) every frame it is drawn.
+    fn canvas(&mut self, prepaint: &'static FnOnceVtable) -> Out {
+        self.canvas_with(prepaint, 1)
+    }
+    /// `canvas` whose prepaint closure gets `data` (allocated with Discord's allocator, which frees it after the call;
+    /// 1 for none).
+    fn canvas_with(&mut self, prepaint: &'static FnOnceVtable, data: usize) -> Out {
+        let c = self.buf();
+        let el = self.buf();
+        unsafe {
+            call!(F::StyleDefault, fn(Out), c); // Canvas<()>: its StyleRefinement first (0x280 bytes)
+            *c.add(0x275) = 1; // position: Absolute
+            for k in 0..4 {
+                *(c.add(0x1c8 + 8 * k) as *mut u64) = px(0.0); // inset 0
+            }
+            for o in [0x1e8, 0x1f0] {
+                *(c.add(o) as *mut u64) = (1f32.to_bits() as u64) << 32 | 2; // 100%
+            }
+            // then the prepaint and paint closures, Box<dyn FnOnce>: (data, vtable); no captured data (dangling 1)
+            *(c.add(0x280) as *mut [usize; 2]) = [data, prepaint as *const FnOnceVtable as usize];
+            *(c.add(0x290) as *mut [usize; 2]) = [1, &NO_PAINT as *const FnOnceVtable as usize];
+            call!(F::CanvasAny, fn(Out, Out), el, c);
+        }
+        el
+    }
+    /// `el` painted after everything else in the window (on top of it), where it is laid out: GPUI's deferred, with a
+    /// priority: higher ones paint later (above lower ones).
+    fn deferred_with(&mut self, el: Out, priority: usize) -> Out {
+        let d = self.buf();
+        let out = self.buf();
+        unsafe {
+            std::ptr::copy_nonoverlapping(el, d, 0x20); // Deferred { child: AnyElement, priority }
+            *(d.add(0x20) as *mut usize) = priority;
+            call!(F::DeferredAny, fn(Out, Out), out, d);
+        }
+        out
+    }
+    /// `el` pinned at a point of the window (logical px), by its `corner` (0 top left, 1 top right, 2 bottom left,
+    /// 3 bottom right): GPUI's anchored, which places it at paint time, so scrolling doesn't move it.
+    fn anchored(&mut self, el: Out, at: [f32; 2], corner: u8) -> Out {
+        let a = self.buf();
+        let out = self.buf();
+        unsafe {
+            call!(F::Anchored, fn(Out), a);
+            *a.add(0x48) = 1; // anchor_position: Some
+            *(a.add(0x4c) as *mut [f32; 2]) = at;
+            *a.add(0x7c) = corner;
+            *(a.add(0x5c) as *mut u32) = 0; // fit: snap to the window
+            call!(F::AnchoredChild, fn(Out, Out), a, el);
+            call!(F::AnchoredAny, fn(Out, Out), out, a);
+        }
+        out
+    }
+    /// The div with `el` (any element) added as its last child.
+    fn child_any(&mut self, d: Out, el: Out) -> Out {
+        let o = self.buf();
+        unsafe { call!(F::HostChild, fn(Out, Out, Out) -> Out, o, d, el) };
+        o
+    }
+    /// Adds an element (a switch, another div made into an element) as the div's child.
+    fn child_el(&mut self, d: Out, el: Out) {
+        unsafe { call!(F::ChildEl, fn(Out, Out), d, el) };
+    }
     /// The div's style (GPUI StyleRefinement), to set what Discord's own setters don't reach. Offsets are from
     /// Phoenix's `impl Debug for StyleRefinement`: corner_radii 0x130, background 0x150, padding 0x198, gap 0x1b8,
     /// size 0x1e8, flex_wrap 0x276, flex_direction 0x278, align_items 0x279, justify_content 0x27c.
@@ -712,7 +854,7 @@ impl Ui {
         }
         let holder = self.map2(F::ChildButton, holder, button);
         let controls = self.map2(F::ChildDiv, controls, holder);
-        unsafe { call!(F::ChildEl, fn(Out, Out), controls, switch) };
+        self.child_el(controls, switch);
         let head = self.map2(F::ChildDiv, head, controls);
         let card = self.map2(F::ChildDiv, card, head);
         let d = self.text(subtitle);
@@ -779,7 +921,10 @@ impl Ui {
 
 // Discord calls click handlers as `fn(window, app)`; one per plugin slot
 macro_rules! edit_handlers {
-    ($($i:literal),*) => { const EDIT_HANDLERS: &[Handler] = &[$({ extern "C" fn h(_: *mut c_void, _: *mut c_void) { popup::open($i) } h }),*]; };
+    ($($i:literal),*) => { const EDIT_HANDLERS: &[Handler] = &[$({ extern "C" fn h(_: *mut c_void, _: *mut c_void) {
+        native::OPEN.store($i, Ordering::Relaxed);
+        native::redraw();
+    } h }),*]; };
 }
 edit_handlers!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31);
 
@@ -793,11 +938,16 @@ struct SwitchVtable {
 static SWITCH_VTABLE: SwitchVtable = SwitchVtable { drop: 0, size: 0x18, align: 8, call: [on_switch; 3] };
 
 extern "C" fn on_switch(data: *const usize, checked: u8, _window: *mut c_void, _cx: *mut c_void) {
-    if let Some(p) = PLUGINS.get(unsafe { *data }) {
+    let slot = unsafe { *data };
+    if slot >= native::OPTION_SLOTS {
+        let k = slot - native::OPTION_SLOTS;
+        return native::option_switch(k / 256, k % 256, checked != 0);
+    }
+    if let Some(p) = PLUGINS.get(slot) {
         set_enabled(p.name, checked != 0);
         (p.apply)(checked != 0);
         // most plugins switch live, but some only take full effect in a fresh Discord (patched tables, cached UI)
-        popup::restart_prompt(&format!("Restart Discord to fully apply {} ({}).", p.name, if checked != 0 { "on" } else { "off" }));
+        native::restart_prompt(&format!("Restart Discord to fully apply {} ({}).", p.name, if checked != 0 { "on" } else { "off" }));
     }
 }
 
@@ -871,7 +1021,42 @@ pub extern "C" fn phoxis_page(_out: Out, _page: u8, _window: *mut c_void, _cx: *
     )
 }
 
-extern "C" fn page_entry(out: Out, page: u8, _window: *mut c_void, cx: *mut c_void) -> Out {
+/// The installer found where the user panel's card goes into its host (MediaPlayer draws its card there).
+pub(crate) fn host_child_available() -> bool {
+    host().is_some_and(|h| h.rva[F::HostChild as usize] != 0)
+}
+
+/// Page 201: the user panel's host div gets MediaPlayer's card (when something plays), then the panel's own card.
+/// `host` and `card` are the arguments of Discord's `child(out, host, &card)`.
+fn panel_host(out: Out, host_div: Out, card: Out) -> Out {
+    let mut ui = Ui(Vec::with_capacity(64));
+    let child = |o: Out, d: Out, e: Out| unsafe { call!(F::HostChild, fn(Out, Out, Out) -> Out, o, d, e) };
+    let mut els = vec![];
+    {
+        // where the host is (for the notices in the window's corner), then the notices and the media player
+        els.push(ui.canvas(&native::HOST_BOUNDS));
+        let bg = popup::player::panel_hsla();
+        els.extend(native::notice_stack(&mut ui, bg));
+        els.extend(popup::player::native_card(&mut ui));
+    }
+    let mut host = host_div;
+    for el in els {
+        let next = ui.buf();
+        child(next, host, el);
+        host = next;
+    }
+    child(out, host, card)
+}
+
+/// A plugin's "Classic window" option: its old separate window instead of drawing inside Discord.
+pub(crate) fn classic(plugin: &str) -> bool {
+    option(&format!("{plugin}.classic")).as_deref() == Some("1")
+}
+
+extern "C" fn page_entry(out: Out, page: u8, window: *mut c_void, cx: *mut c_void) -> Out {
+    if page == 201 {
+        return panel_host(out, window as Out, cx as Out);
+    }
     if page == gameactivity::PAGE_PANEL {
         return gameactivity::panel_button(out, cx); // the user panel's button row: `out` is the row, the new row is returned
     }
@@ -881,19 +1066,35 @@ extern "C" fn page_entry(out: Out, page: u8, _window: *mut c_void, cx: *mut c_vo
 
 fn draw_page(out: Out, page: u8) {
     let mut ui = Ui(Vec::with_capacity(128));
+    let mut ui_notices = native::page_notices(&mut ui);
+    // the Plugins page opens on its list when it is come back to (from another page, or Settings reopened)
+    {
+        static LAST: Mutex<Option<u8>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        // another page was shown (a click on "Plugins" itself: see dblclick's `nameat`)
+        let away = *last != Some(page);
+        if away && page != PAGE_PHOXIS && page != PAGE_BACKUP {
+            native::OPEN.store(usize::MAX, Ordering::Relaxed);
+        }
+        *last = Some(page);
+    }
     if page == PAGE_PHOXIS {
         let github = ui.button("phoxis-github", "GitHub", false, open_github);
-        let rows = vec![ui.row(concat!("Phoxis ", env!("CARGO_PKG_VERSION")), "A client mod for Discord's new desktop app (Phoenix).", github)];
+        let mut rows: Vec<Out> = vec![];
+        rows.push(ui.row(concat!("Phoxis ", env!("CARGO_PKG_VERSION")), "A client mod for Discord's new desktop app (Phoenix).", github));
+        rows.extend(ui_notices.take());
         ui.page(out, "Phoxis", "Turn plugins on and off on the Plugins page. Discord is a trademark of Discord Inc.; Phoxis is not affiliated with it.", rows);
     } else if page == PAGE_BACKUP {
         let import = ui.button("phoxis-import", "Import Settings", true, backup::import);
         let export = ui.button("phoxis-export", "Export Settings", true, backup::export);
         let folder = ui.button("phoxis-folder", "Open Folder", false, backup::open_folder);
-        let rows = vec![
+        let mut rows: Vec<Out> = vec![];
+        rows.extend([
             ui.row("Import Settings", "Warning: importing a settings file overwrites your current settings.", import),
             ui.row("Export Settings", "Saves your plugin settings (which plugins are on, and their options) as a JSON file.", export),
             ui.row("Settings folder", "Opens the folder with settings.json and phoxis.log.", folder),
-        ];
+        ]);
+        rows.extend(ui_notices.take());
         ui.page(out, "Backup & Restore", "Import and export your Phoxis settings as a JSON file, to move them to another device or keep them after reinstalling Discord or Phoxis.", rows);
     } else {
         // (switch id, settings button id) per plugin, made once: Discord keeps these as &'static str
@@ -902,7 +1103,15 @@ fn draw_page(out: Out, page: u8) {
         let ids = IDS.get_or_init(|| {
             PLUGINS.iter().map(|p| [leak(format!("phoxis-plugin-{}", p.name)), leak(format!("phoxis-edit-{}", p.name))]).collect()
         });
-        let mut rows = vec![];
+        let mut rows: Vec<Out> = vec![];
+        let open = native::OPEN.load(Ordering::Relaxed);
+        if let Some(p) = PLUGINS.get(open) {
+            // one plugin's settings, in place of the list
+            let sw = ui.switch(ids[open][0], enabled(p.name), open);
+            rows.extend(native::settings_rows(&mut ui, open, sw));
+            rows.extend(ui_notices.take());
+            return ui.page(out, "Plugins", "Plugins change how Discord works. Changes apply right away.", rows);
+        }
         // info card
         let info = ui.flex(true, 4.0);
         ui.card(info, 1.0);
@@ -981,6 +1190,7 @@ fn draw_page(out: Out, page: u8) {
             grid = ui.map2(F::ChildDiv, grid, card);
         }
         rows.push(ui.map(F::AnyEl, grid));
+        rows.extend(ui_notices.take());
         ui.page(out, "Plugins", "Plugins change how Discord works. Changes apply right away.", rows);
     }
 }
@@ -993,8 +1203,11 @@ pub extern "system" fn DllMain(_: *mut c_void, reason: u32, _: *mut c_void) -> i
         dblclick::start();
         redtext::install(at(F::LineShape));
         fakenitro::install(at(F::BodyCopyCall), at(F::BodyCopy));
+        gateway::install_edit_text(at(F::EditTextCall), at(F::EditText));
         relationships::install(at(F::ReadySlot));
         gameactivity::install();
+        icons::install();
+        popup::player::hook_cursor();
         for p in PLUGINS {
             (p.apply)(enabled(p.name)); // off matters too: EmojiReplace writes the original tables back
         }
