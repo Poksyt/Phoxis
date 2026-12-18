@@ -118,6 +118,20 @@ fn redraw(hwnd: *mut c_void) {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_show_current_game() {
+        // status (11) { show_current_game (3) { value (1): false } } and with true
+        assert_eq!(show_current_game(&[0x5a, 0x04, 0x1a, 0x02, 0x08, 0x00]), Some(false));
+        assert_eq!(show_current_game(&[0x5a, 0x04, 0x1a, 0x02, 0x08, 0x01]), Some(true));
+        assert_eq!(show_current_game(&[0x5a, 0x00]), None);
+        assert_eq!(base64_decode("WgQaAggA").as_deref(), Some(&[0x5a, 0x04, 0x1a, 0x02, 0x08, 0x00][..]));
+    }
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn GetCursorPos(p: *mut [i32; 2]) -> i32;
@@ -156,6 +170,176 @@ extern "C" fn seen(kind: usize, value: usize, h0: usize, h1: usize) {
         *HANDLE.lock().unwrap_or_else(|e| e.into_inner()) = Some((h0, h1));
         crate::set_option(KEY, if value & 1 != 0 { "0" } else { "1" });
         redraw(crate::dblclick::main_window());
+    }
+}
+
+// ---- the same setting as Discord keeps it: settings are a protobuf where status (field 11) > show_current_game (3)
+// is a BoolValue (value: 1). Phoenix caches them in its cache.sqlite (user_settings_proto, "settings.preloaded"),
+// read through Windows' own SQLite at start; USER_SETTINGS_PROTO_UPDATE brings changes (base64) ----
+
+/// Discord's "Share my activity", once known: 0 unknown, 1 on, 2 off.
+static SHARES: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+fn base64_decode(s: &str) -> Option<Vec<u8>> {
+    let val = |c: u8| match c {
+        b'A'..=b'Z' => Some(c - b'A'),
+        b'a'..=b'z' => Some(c - b'a' + 26),
+        b'0'..=b'9' => Some(c - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    };
+    let (mut out, mut acc, mut bits) = (Vec::new(), 0u32, 0);
+    for c in s.bytes().filter(|&c| c != b'=') {
+        acc = acc << 6 | val(c)? as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
+}
+
+/// The fields of one protobuf message: (field number, varint value or length-delimited bytes).
+fn fields(mut b: &[u8]) -> Vec<(u64, u64, &[u8])> {
+    fn varint(b: &mut &[u8]) -> Option<u64> {
+        let mut v = 0u64;
+        for i in 0..10 {
+            let (&x, rest) = b.split_first()?;
+            *b = rest;
+            v |= ((x & 0x7f) as u64) << (7 * i);
+            if x < 0x80 {
+                return Some(v);
+            }
+        }
+        None
+    }
+    let mut out = vec![];
+    while let Some(key) = varint(&mut b) {
+        let (field, wire) = (key >> 3, key & 7);
+        match wire {
+            0 => match varint(&mut b) { Some(v) => out.push((field, v, &[][..])), None => break },
+            2 => {
+                let Some(n) = varint(&mut b) else { break };
+                if n as usize > b.len() { break }
+                let (data, rest) = b.split_at(n as usize);
+                out.push((field, 0, data));
+                b = rest;
+            }
+            1 if b.len() >= 8 => b = &b[8..],
+            5 if b.len() >= 4 => b = &b[4..],
+            _ => break,
+        }
+    }
+    out
+}
+
+/// status.show_current_game in the settings protobuf, if it is there.
+fn show_current_game(proto: &[u8]) -> Option<bool> {
+    let status = fields(proto).into_iter().rev().find(|f| f.0 == 11)?.2;
+    let wrapper = fields(status).into_iter().rev().find(|f| f.0 == 3)?.2;
+    Some(fields(wrapper).iter().any(|f| f.0 == 1 && f.1 != 0))
+}
+
+/// Discord's settings arrived: in full (`full`: an unset value means sharing, Discord's default) or as a change.
+/// The button follows Discord's setting.
+fn on_settings(proto: &[u8], full: bool) {
+    let Some(shares) = show_current_game(proto).or(full.then_some(true)) else { return };
+    SHARES.store(if shares { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    sync();
+}
+
+/// The settings Phoenix cached from the last session: its newest cache.sqlite, read-only, through winsqlite3.dll.
+fn cached_settings() -> Option<Vec<u8>> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LoadLibraryW(n: *const u16) -> *mut c_void;
+        fn GetProcAddress(m: *mut c_void, n: *const u8) -> *mut c_void;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let flavour = exe.parent()?.parent()?.file_name()?.to_string_lossy().into_owned();
+    let store = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(format!("{flavour}-PhoenixData")).join("store");
+    let db = std::fs::read_dir(store).ok()?.flatten().map(|d| d.path().join("cache.sqlite"))
+        .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p))).max()?.1;
+    unsafe {
+        let name: Vec<u16> = "winsqlite3.dll\0".encode_utf16().collect();
+        let lib = LoadLibraryW(name.as_ptr());
+        if lib.is_null() {
+            return None;
+        }
+        let f = |n: &str| GetProcAddress(lib, n.as_ptr());
+        let (open, prepare, step, blob, bytes, finalize, close) = (f("sqlite3_open_v2\0"), f("sqlite3_prepare_v2\0"),
+            f("sqlite3_step\0"), f("sqlite3_column_blob\0"), f("sqlite3_column_bytes\0"), f("sqlite3_finalize\0"), f("sqlite3_close\0"));
+        if [open, prepare, step, blob, bytes, finalize, close].iter().any(|p| p.is_null()) {
+            return None;
+        }
+        let open: extern "system" fn(*const u8, *mut *mut c_void, i32, *const u8) -> i32 = std::mem::transmute(open);
+        let prepare: extern "system" fn(*mut c_void, *const u8, i32, *mut *mut c_void, *mut c_void) -> i32 = std::mem::transmute(prepare);
+        let step: extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(step);
+        let blob: extern "system" fn(*mut c_void, i32) -> *const u8 = std::mem::transmute(blob);
+        let bytes: extern "system" fn(*mut c_void, i32) -> i32 = std::mem::transmute(bytes);
+        let finalize: extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(finalize);
+        let close: extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(close);
+        let path = format!("{}\0", db.to_string_lossy());
+        let mut h = std::ptr::null_mut();
+        if open(path.as_ptr(), &mut h, 1, std::ptr::null()) != 0 { // SQLITE_OPEN_READONLY
+            close(h);
+            return None;
+        }
+        let mut stmt = std::ptr::null_mut();
+        let sql = "SELECT v FROM user_settings_proto WHERE k = 'settings.preloaded'\0";
+        let mut out = None;
+        if prepare(h, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut()) == 0 {
+            if step(stmt) == 100 { // SQLITE_ROW
+                let (p, n) = (blob(stmt, 0), bytes(stmt, 0));
+                if !p.is_null() && n > 0 {
+                    out = Some(std::slice::from_raw_parts(p, n as usize).to_vec());
+                }
+            }
+            finalize(stmt);
+        }
+        close(h);
+        out
+    }
+}
+
+/// The settings event Discord sends when a setting changes: {"settings": {"type": 1, "proto": ".."}, "partial": ..}
+pub fn on_settings_event(j: &str) {
+    let s = crate::json::object(j, "settings").unwrap_or(j);
+    if crate::json::raw_field(s, "type").as_deref() == Some("1") {
+        if let Some(p) = crate::json::str_field(s, "proto").and_then(|p| base64_decode(&p)) {
+            on_settings(&p, crate::json::raw_field(j, "partial").as_deref() == Some("false"));
+        }
+    }
+}
+
+/// Makes the button match Discord's setting, when that is known.
+fn sync() {
+    let hide = match SHARES.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => "0",
+        2 => "1",
+        _ => return,
+    };
+    if crate::option(KEY).as_deref() != Some(hide) {
+        crate::set_option(KEY, hide);
+        crate::log("GameActivityToggle: matched Discord's Share my activity");
+        redraw(crate::dblclick::main_window());
+    }
+}
+
+/// Switched on (also at start): the button starts out as Discord's setting is. Off Discord's loader lock and UI thread.
+pub fn apply(on: bool) {
+    if on {
+        std::thread::spawn(|| {
+            if SHARES.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                match cached_settings() {
+                    Some(p) => on_settings(&p, true),
+                    None => crate::log("GameActivityToggle: couldn't read Discord's cached settings"),
+                }
+            }
+            sync();
+        });
     }
 }
 

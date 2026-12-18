@@ -402,7 +402,7 @@ const PLUGINS: &[Plugin] = &[
     Plugin {
         name: "GameActivityToggle",
         description: "Adds a button next to mute and deafen that hides or shows your game activity.",
-        apply: no_op, options: &[],
+        apply: gameactivity::apply, options: &[],
     },
     Plugin {
         name: "FakeNitro",
@@ -1124,7 +1124,7 @@ fn draw_page(out: Out, page: u8) {
         rows.push(ui.label("FILTERS"));
         let filters = ui.flex(false, 8.0);
         unsafe { *ui.style(filters).add(0x279) = 4 }; // align_items: Center
-        let field = ui.flex(false, 4.0);
+        let field = ui.flex(false, 0.0); // no gap: the text comes in pieces (before / selected / after) while typing
         ui.card(field, 0.0);
         if filterbar::ACTIVE.load(Ordering::Relaxed) {
             unsafe { *(ui.style(field).add(0x150 + 8) as *mut [f32; 4]) = [0.0, 0.0, 0.5, 0.18] }; // focused
@@ -1143,10 +1143,14 @@ fn draw_page(out: Out, page: u8) {
         }
         // muted text, with a transparent button (variant ColorMix, label of spaces) laid over the whole field: clicking
         // anywhere in it starts typing
-        let (text, _) = filterbar::shown();
-        let t = ui.text(text);
-        let t = ui.map(F::Body, t);
-        let field = ui.map2(F::ChildText, field, t);
+        let field = match filterbar::editing() {
+            Some((e, blink)) => native::edit_spans(&mut ui, field, &e, blink),
+            None => {
+                let t = ui.text(filterbar::shown().0);
+                let t = ui.map(F::Body, t);
+                ui.map2(F::ChildText, field, t)
+            }
+        };
         let cover = ui.flex(false, 0.0);
         unsafe {
             let st = ui.style(cover);

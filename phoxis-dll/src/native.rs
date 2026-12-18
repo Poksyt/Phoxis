@@ -457,31 +457,27 @@ fn commit_edit() {
 }
 
 /// Discord's window messages while a field is active; true when handled (Discord must not see it).
-pub fn key(msg: u32, wp: usize) -> bool {
+/// What a key did to a text being typed into.
+pub enum Keyed {
+    /// changed, or the caret moved: redraw
+    Edited,
+    /// Enter: keep it
+    Commit,
+    /// Escape: leave it
+    Cancel,
+    /// not for the field: Discord gets it
+    Pass,
+}
+
+/// The keys every Phoxis text field shares: typing, Backspace / Delete, the arrows, Home / End (Shift selects),
+/// Ctrl+A / C / X / V, Enter and Escape. `number` fields only take digits.
+pub fn edit_key(edit: &mut crate::textedit::TextEdit, msg: u32, wp: usize, number: bool) -> Keyed {
     #[link(name = "user32")]
     extern "system" {
         fn GetKeyState(k: i32) -> i16;
     }
-    // the key-up of the Enter or Escape that ended typing: Discord would close Settings on Escape
-    if msg == 0x0101 && matches!(wp, 0x0d | 0x1b) && SWALLOW_UP.swap(false, Ordering::Relaxed) {
-        return true;
-    }
-    let mut e = EDIT.lock().unwrap_or_else(|e| e.into_inner());
-    let Some((p, o, edit)) = e.as_mut() else { return false };
-    let number = matches!(PLUGINS[*p].options[*o].kind, Kind::Number(_));
     let digits = |s: String| if number { s.chars().filter(char::is_ascii_digit).collect() } else { s };
     match msg {
-        0x0201 | 0x0204 => {
-            // a click on the field itself keeps it open: its second click of a double-click selects all, in `click`
-            if msg == 0x0201 && HOVER_FIELD.load(Ordering::Relaxed) == *p * 256 + *o {
-                return false;
-            }
-            // a click elsewhere saves it (a click on a button saves first too, in `click`)
-            drop(e);
-            commit_edit();
-            redraw();
-            false
-        }
         0x0100 => {
             // WM_KEYDOWN: moving, selecting, the clipboard (typing itself comes as WM_CHAR)
             let ctrl = unsafe { GetKeyState(0x11) } < 0;
@@ -501,43 +497,18 @@ pub fn key(msg: u32, wp: usize) -> bool {
                     }
                 }
                 (0x56, true) => edit.insert(&digits(clipboard_get())),
-                (0x1b, _) => {
-                    // Escape: leave the field, keep what was saved (its key-up is swallowed too)
-                    *e = None;
-                    SWALLOW_UP.store(true, Ordering::Relaxed);
-                    drop(e);
-                    redraw();
-                    return true;
-                }
-                (0x0d, _) => {
-                    SWALLOW_UP.store(true, Ordering::Relaxed);
-                    drop(e);
-                    commit_edit();
-                    redraw();
-                    return true;
-                }
+                (0x1b, _) => return Keyed::Cancel,
+                (0x0d, _) => return Keyed::Commit,
                 // anything else goes on: Windows turns it into the typed character (WM_CHAR)
-                _ => return false,
+                _ => return Keyed::Pass,
             }
-            drop(e);
-            BLINK.store(true, Ordering::Relaxed);
-            redraw();
-            true
+            Keyed::Edited
         }
         0x0102 => {
             match wp {
                 8 => edit.backspace(),
-                0x1b => {
-                    *e = None; // Escape: keep what was saved
-                    SWALLOW_UP.store(true, Ordering::Relaxed);
-                }
-                0x0d => {
-                    SWALLOW_UP.store(true, Ordering::Relaxed);
-                    drop(e);
-                    commit_edit();
-                    redraw();
-                    return true;
-                }
+                0x1b => return Keyed::Cancel,
+                0x0d => return Keyed::Commit,
                 c if c >= 0x20 => {
                     if let Some(ch) = char::from_u32(c as u32) {
                         edit.insert(&digits(ch.to_string()));
@@ -545,8 +516,46 @@ pub fn key(msg: u32, wp: usize) -> bool {
                 }
                 _ => {} // control characters (Ctrl+A ...): handled as key-downs
             }
+            Keyed::Edited
+        }
+        _ => Keyed::Pass,
+    }
+}
+
+/// Discord's window messages while a field is active; true when handled (Discord must not see it).
+pub fn key(msg: u32, wp: usize) -> bool {
+    // the key-up of the Enter or Escape that ended typing: Discord would close Settings on Escape
+    if msg == 0x0101 && matches!(wp, 0x0d | 0x1b) && SWALLOW_UP.swap(false, Ordering::Relaxed) {
+        return true;
+    }
+    let mut e = EDIT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some((p, o, edit)) = e.as_mut() else { return false };
+    match msg {
+        0x0201 | 0x0204 => {
+            // a click on the field itself keeps it open: its second click of a double-click selects all, in `click`
+            if msg == 0x0201 && HOVER_FIELD.load(Ordering::Relaxed) == *p * 256 + *o {
+                return false;
+            }
+            // a click elsewhere saves it (a click on a button saves first too, in `click`)
             drop(e);
-            BLINK.store(true, Ordering::Relaxed);
+            commit_edit();
+            redraw();
+            false
+        }
+        0x0100 | 0x0102 => {
+            let number = matches!(PLUGINS[*p].options[*o].kind, Kind::Number(_));
+            match edit_key(edit, msg, wp, number) {
+                Keyed::Pass => return false,
+                Keyed::Edited => BLINK.store(true, Ordering::Relaxed),
+                Keyed::Cancel => *e = None, // keep what was saved
+                Keyed::Commit => {
+                    drop(e);
+                    commit_edit();
+                }
+            }
+            if matches!(wp, 0x0d | 0x1b) {
+                SWALLOW_UP.store(true, Ordering::Relaxed); // its key-up is swallowed too
+            }
             redraw();
             true
         }
@@ -949,6 +958,56 @@ pub(crate) enum Control {
 }
 
 /// A text field (a div): a darker box with the value (or the hint, greyed), and a caret while it is being typed into.
+/// The text being typed into, as children of `f`: before / in (highlighted) / after the selection, with the caret: a
+/// thin bar with no width of its own (negative margins), so blinking moves nothing; its height also keeps an empty
+/// field from shrinking.
+pub fn edit_spans(ui: &mut Ui, mut f: Out, e: &crate::textedit::TextEdit, blink: bool) -> Out {
+    let (a, b) = e.selection().unwrap_or((e.caret, e.caret));
+    let part = |r: std::ops::Range<usize>| e.text[r].iter().collect::<String>();
+    for (k, s) in [part(0..a), part(a..b), part(b..e.text.len())].into_iter().enumerate() {
+        if k == 1 && e.selection().is_none() {
+            // the caret: a thin bar with no width of its own (negative margins), so blinking moves nothing;
+            // its height also keeps an empty field from shrinking
+            let bar = ui.flex(false, 0.0);
+            unsafe {
+                let st = ui.style(bar);
+                *(st.add(0x1e8) as *mut u64) = crate::px(2.0);
+                *(st.add(0x1f0) as *mut u64) = crate::px(18.0);
+                *(st.add(0x220) as *mut u64) = crate::px(-1.0);
+                *(st.add(0x230) as *mut u64) = crate::px(-1.0);
+                let bg = st.add(0x150);
+                std::ptr::write_bytes(bg, 0, 0x48);
+                let on = if blink { 1.0 } else { 0.0 };
+                let l = if crate::theme::light() { 0.1 } else { 0.95 };
+                *(bg.add(8) as *mut [f32; 4]) = [0.0, 0.0, l, on];
+            }
+            f = ui.map2(F::ChildDiv, f, bar);
+        }
+        if s.is_empty() {
+            continue;
+        }
+        let t = ui.text(intern(&s));
+        let t = ui.map(F::Body, t);
+        if k == 1 {
+            let sel = ui.flex(false, 0.0);
+            unsafe {
+                let st = ui.style(sel);
+                let bg = st.add(0x150);
+                std::ptr::write_bytes(bg, 0, 0x48);
+                *(bg.add(8) as *mut [f32; 4]) = [0.66, 0.8, 0.65, 0.55]; // selection: blurple
+                for k in 0..4 {
+                    *(st.add(0x130 + 8 * k) as *mut u64) = crate::px(2.0);
+                }
+            }
+            let sel = ui.map2(F::ChildText, sel, t);
+            f = ui.map2(F::ChildDiv, f, sel);
+        } else {
+            f = ui.map2(F::ChildText, f, t);
+        }
+    }
+    f
+}
+
 fn field(ui: &mut Ui, id: &'static str, editing: Option<crate::textedit::TextEdit>, value: &str, hint: &'static str, on: Click, key: usize) -> Out {
     let f = ui.flex(false, 0.0);
     let hovered = HOVER_FIELD.load(Ordering::Relaxed) == key;
@@ -972,50 +1031,7 @@ fn field(ui: &mut Ui, id: &'static str, editing: Option<crate::textedit::TextEdi
     let mut f = f;
     match &editing {
         Some(e) => {
-            // the text before / in / after the selection (highlighted), or the blinking caret
-            let (a, b) = e.selection().unwrap_or((e.caret, e.caret));
-            let part = |r: std::ops::Range<usize>| e.text[r].iter().collect::<String>();
-            for (k, s) in [part(0..a), part(a..b), part(b..e.text.len())].into_iter().enumerate() {
-                if k == 1 && e.selection().is_none() {
-                    // the caret: a thin bar with no width of its own (negative margins), so blinking moves nothing;
-                    // its height also keeps an empty field from shrinking
-                    let bar = ui.flex(false, 0.0);
-                    unsafe {
-                        let st = ui.style(bar);
-                        *(st.add(0x1e8) as *mut u64) = crate::px(2.0);
-                        *(st.add(0x1f0) as *mut u64) = crate::px(18.0);
-                        *(st.add(0x220) as *mut u64) = crate::px(-1.0);
-                        *(st.add(0x230) as *mut u64) = crate::px(-1.0);
-                        let bg = st.add(0x150);
-                        std::ptr::write_bytes(bg, 0, 0x48);
-                        let on = if BLINK.load(Ordering::Relaxed) { 1.0 } else { 0.0 };
-                        let l = if crate::theme::light() { 0.1 } else { 0.95 };
-                        *(bg.add(8) as *mut [f32; 4]) = [0.0, 0.0, l, on];
-                    }
-                    f = ui.map2(F::ChildDiv, f, bar);
-                }
-                if s.is_empty() {
-                    continue;
-                }
-                let t = ui.text(intern(&s));
-                let t = ui.map(F::Body, t);
-                if k == 1 {
-                    let sel = ui.flex(false, 0.0);
-                    unsafe {
-                        let st = ui.style(sel);
-                        let bg = st.add(0x150);
-                        std::ptr::write_bytes(bg, 0, 0x48);
-                        *(bg.add(8) as *mut [f32; 4]) = [0.66, 0.8, 0.65, 0.55]; // selection: blurple
-                        for k in 0..4 {
-                            *(st.add(0x130 + 8 * k) as *mut u64) = crate::px(2.0);
-                        }
-                    }
-                    let sel = ui.map2(F::ChildText, sel, t);
-                    f = ui.map2(F::ChildDiv, f, sel);
-                } else {
-                    f = ui.map2(F::ChildText, f, t);
-                }
-            }
+            f = edit_spans(ui, f, e, BLINK.load(Ordering::Relaxed));
         }
         None => {
             let t = ui.text(if value.is_empty() { hint } else { intern(value) });

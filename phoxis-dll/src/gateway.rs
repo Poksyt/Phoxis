@@ -75,6 +75,7 @@ extern "C" fn wrapper<const E: usize>(out: *mut u64, state: *mut c_void, ev: *co
     };
     if E == SETTINGS_A || E == SETTINGS_B {
         crate::theme::settings_changed(); // the theme may have changed
+        crate::gameactivity::on_settings_event(json);
         return call(E, ev);
     }
     if E == MESSAGE_CREATE || E == MESSAGE_UPDATE || E == MESSAGE_DELETE {
