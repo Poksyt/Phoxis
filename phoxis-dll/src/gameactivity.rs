@@ -113,7 +113,7 @@ fn redraw(hwnd: *mut c_void) {
         GetCursorPos(&mut p);
         ScreenToClient(hwnd, &mut p);
         for dy in [-60, 0] {
-            PostMessageW(hwnd, 0x0200, 0, (((p[1] + dy) as isize & 0xffff) << 16) | (p[0] as isize & 0xffff));
+            PostMessageW(hwnd, 0x0200, crate::filterbar::POKE, (((p[1] + dy) as isize & 0xffff) << 16) | (p[0] as isize & 0xffff));
         }
     }
 }

@@ -29,6 +29,56 @@ fn limits(m: f64) -> (f64, f64, f32) {
     (20.0 * (2.0 * m).log10() / (end / 100.0 - 1.0), end, end as f32)
 }
 
+/// The media engine (discord_media_core.dll, in Discord's process) turns every user and stream volume into a gain
+/// with `clamp(v, 0, 200) / 100`; this is its `movss xmm0, [200.0]; minss xmm0, xmm1`, matched with its surroundings.
+const MEDIA_CLAMP: &[Option<u8>] = &{
+    const fn b(s: &[u8; 50], mask: u64) -> [Option<u8>; 50] {
+        let mut out = [None; 50];
+        let mut i = 0;
+        while i < 50 {
+            if mask & (1 << i) == 0 {
+                out[i] = Some(s[i]);
+            }
+            i += 1;
+        }
+        out
+    }
+    // wildcards: the jump offset (12) and the three rip offsets (17..21, 33..37, 45..49)
+    b(b"\x66\x0f\x7e\xc0\x01\xc0\x3d\xff\xff\xff\xfe\x76\x09\xf3\x0f\x10\x05\0\0\0\0\xc3\x0f\x57\xc9\xf3\x0f\x5f\xc8\xf3\x0f\x10\x05\0\0\0\0\xf3\x0f\x5d\xc1\xf3\x0f\x5e\x05\0\0\0\0\xc3",
+      1 << 12 | 0xf << 17 | 0xf << 33 | 0xf << 45)
+};
+/// Where the 12 bytes to replace start in MEDIA_CLAMP.
+const MEDIA_CLAMP_AT: usize = 29;
+
+/// The engine's 200% gain cap, lifted (`movaps xmm0, xmm1` and nops: gain = max(v, 0) / 100) or put back. The engine is
+/// loaded once Discord's voice starts, so this waits for it.
+fn media_clamp(on: bool) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleHandleW(n: *const u16) -> usize;
+    }
+    std::thread::spawn(move || {
+        let name: Vec<u16> = "discord_media_core.dll\0".encode_utf16().collect();
+        let base = loop {
+            match unsafe { GetModuleHandleW(name.as_ptr()) } {
+                0 => std::thread::sleep(std::time::Duration::from_secs(1)),
+                b => break b,
+            }
+        };
+        unsafe {
+            let size = *((base + *((base + 0x3c) as *const u32) as usize + 0x50) as *const u32) as usize; // SizeOfImage
+            let image = std::slice::from_raw_parts(base as *const u8, size);
+            let found = image.windows(MEDIA_CLAMP.len())
+                .position(|w| w.iter().zip(MEDIA_CLAMP).all(|(b, p)| p.map_or(true, |p| p == *b)))
+                .or_else(|| ORIGINAL.lock().ok()?.keys().find(|a| (base..base + size).contains(a)).map(|a| a - base - MEDIA_CLAMP_AT));
+            match found {
+                Some(at) => patch(base + at + MEDIA_CLAMP_AT, on, &[0x0f, 0x28, 0xc1, 0x0f, 0x1f, 0x80, 0, 0, 0, 0, 0x66, 0x90]),
+                None => crate::log("VolumeBooster: the media engine's volume cap not found; volumes stop at 200%"),
+            }
+        }
+    });
+}
+
 /// Sets the curve and caps, and lifts the 200 clamp on volumes loaded from synced settings.
 pub fn volume(on: bool) {
     // the maximum in percent; older settings kept a multiplier of 200%, moved over once so the slider shows it
@@ -50,6 +100,7 @@ pub fn volume(on: bool) {
         // `movapd xmm1, xmmN` (N = 200.0) before `minsd xmm1, xmm0` -> `movapd xmm1, xmm0`: min(v, v), no upper bound
         patch(at(F::VolClamp), on, &[0x66, 0x0f, 0x28, 0xc8, 0x90]);
     }
+    media_clamp(on);
 }
 
 #[cfg(test)]

@@ -165,7 +165,25 @@ fn helper() -> &'static Mutex<Sender<String>> {
     })
 }
 
+/// Whether a bar (MediaPlayer's or a settings slider) is being dragged.
+pub fn dragging() -> bool {
+    crate::popup::player::dragging() || crate::native::dragging()
+}
+
 extern "system" fn wndproc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize {
+    if msg == 0x0200 {
+        if w & crate::filterbar::POKE != 0 {
+            // Phoxis's own redraw nudge: straight to Discord, without the marker
+            return unsafe { CallWindowProcW(*PREV.get().unwrap(), hwnd, msg, w & !crate::filterbar::POKE, l) };
+        }
+        if dragging() {
+            // the real mouse while a bar is dragged: the bar follows it, Discord doesn't see it (else it hovers what is
+            // under the pointer and switches the cursor and hover looks back and forth)
+            crate::popup::player::mouse(msg);
+            crate::native::mouse(msg);
+            return 0;
+        }
+    }
     // Discord's message loop acts on some keys (Escape, Ctrl+letters) before they reach this procedure: a hook on its
     // UI thread sees every message as it is taken from the queue. Installed from here, the UI thread: a hook goes
     // away with the thread that set it.
@@ -222,7 +240,7 @@ extern "system" fn wndproc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> i
             *last = (now, pos);
         }
     }
-    if msg == 0x0020 && (crate::popup::player::dragging() || crate::native::dragging()) {
+    if msg == 0x0020 && dragging() {
         // WM_SETCURSOR: Windows would put the arrow back between Discord's own cursor updates
         unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), 32649 as *const u16)) }; // IDC_HAND
         return 1;

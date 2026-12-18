@@ -66,9 +66,14 @@ pub fn poke() {
     poke_between(p, [p[0], p[1] - 60]);
 }
 
+/// Marks Phoxis's own posted mouse moves in wParam (Windows' MK_ flags use the low bits): dblclick.rs passes these on
+/// while a drag hides the real ones from Discord.
+pub const POKE: usize = 1 << 31;
+
 /// Makes Discord redraw: its idea of the mouse goes on `on` (an element with a hover look), off to `off`, back, and
 /// then to where the mouse really is (screen points), so the hover changes and Discord's last mouse position is right.
-/// The held buttons go along, so a drag in progress isn't cut short.
+/// While a bar is dragged it stays on `on` instead, so Discord doesn't hover (and set the cursor for) whatever is under
+/// the pointer. The held buttons go along, so a drag in progress isn't cut short.
 pub fn poke_between(on: [i32; 2], off: [i32; 2]) {
     #[link(name = "user32")]
     extern "system" {
@@ -81,10 +86,11 @@ pub fn poke_between(on: [i32; 2], off: [i32; 2]) {
     let mut real = [0i32; 2];
     unsafe { GetCursorPos(&mut real) };
     let buttons = if unsafe { GetAsyncKeyState(1) } < 0 { 1 } else { 0 }; // MK_LBUTTON
-    for mut p in [on, off, on, real] {
+    let last = if crate::dblclick::dragging() { on } else { real };
+    for mut p in [on, off, on, last] {
         unsafe {
             ScreenToClient(main, &mut p);
-            PostMessageW(main, 0x0200, buttons, ((p[1] as isize & 0xffff) << 16) | (p[0] as isize & 0xffff));
+            PostMessageW(main, 0x0200, buttons | POKE, ((p[1] as isize & 0xffff) << 16) | (p[0] as isize & 0xffff));
         }
     }
 }

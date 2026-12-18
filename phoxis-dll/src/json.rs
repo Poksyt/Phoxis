@@ -155,7 +155,12 @@ pub fn object<'a>(obj: &'a str, key: &str) -> Option<&'a str> {
 
 /// The objects inside a top-level array field.
 pub fn array_objects<'a>(obj: &'a str, key: &str) -> Vec<&'a str> {
-    let Some(arr) = field(obj, key).filter(|v| v.starts_with('[')) else { return vec![] };
+    field(obj, key).filter(|v| v.starts_with('[')).map_or(vec![], objects)
+}
+
+/// The objects inside the array `arr` (a JSON text starting with '[').
+pub fn objects(arr: &str) -> Vec<&str> {
+    let arr = arr.trim_start();
     let b = arr.as_bytes();
     let (mut out, mut i) = (vec![], 1);
     loop {

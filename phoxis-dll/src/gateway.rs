@@ -138,8 +138,8 @@ struct Logged {
 struct Log {
     map: HashMap<String, Logged>,
     order: std::collections::VecDeque<String>,
-    /// deleted messages we keep showing: (message id, channel id, guild id)
-    deleted: Vec<(String, String, Option<String>)>,
+    /// deleted messages we keep showing: (message id, channel id, guild id, the message JSON as shown)
+    deleted: Vec<(String, String, Option<String>, String)>,
 }
 
 fn logged() -> std::sync::MutexGuard<'static, Log> {
@@ -253,6 +253,81 @@ pub fn install_edit_text(call_site: usize, target: usize) {
     }
 }
 
+// ---- channels opened later: Phoenix loads their messages from the server (ops/history.rs), which knows nothing of
+// deleted messages or old versions. The installer finds the parser of that reply (a JSON array of messages, newest
+// first); its address is passed to the request helper by one `lea r8`, pointed here instead. ----
+
+static HISTORY_PARSE: AtomicUsize = AtomicUsize::new(0);
+
+/// The reply with MessageLogger's view put back: old versions above edited messages, deleted ones (in red) in their
+/// place. None when there is nothing to change.
+fn with_logged(body: &str) -> Option<String> {
+    merged(body, &logged())
+}
+
+fn merged(body: &str, l: &Log) -> Option<String> {
+    let msgs = json::objects(body);
+    let channel = json::str_field(msgs.first()?, "channel_id")?;
+    let id = |m: &str| json::str_field(m, "id").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let oldest = msgs.iter().map(|m| id(m)).min()?;
+    let mut changed = false;
+    let mut out: Vec<(u64, String)> = msgs.iter().map(|m| {
+        let edited = json::str_field(m, "id").and_then(|i| l.map.get(&i)).filter(|x| !x.history.is_empty());
+        match (edited, json::str_field(m, "content")) {
+            (Some(x), Some(c)) => {
+                changed = true;
+                (id(m), json::with_field(m, "content", &json::quote(&with_history(&c, &x.history))))
+            }
+            _ => (id(m), m.to_string()),
+        }
+    }).collect();
+    // shortcut: a deleted message newer than this page goes in too (it may be an older page); Discord keeps one per id
+    for (d, ch, _, shown) in &l.deleted {
+        let d_id = d.parse::<u64>().unwrap_or(0);
+        if *ch == channel && d_id >= oldest && !out.iter().any(|o| o.0 == d_id) {
+            out.push((d_id, shown.clone()));
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    out.sort_by(|a, b| b.0.cmp(&a.0)); // newest first, as the server sends them
+    Some(format!("[{}]", out.into_iter().map(|o| o.1).collect::<Vec<_>>().join(",")))
+}
+
+extern "C" fn history_hook(out: usize, ptr: *const u8, len: usize) -> usize {
+    let f: extern "C" fn(usize, *const u8, usize) -> usize = unsafe { std::mem::transmute(HISTORY_PARSE.load(Ordering::Relaxed)) };
+    let body = unsafe { std::str::from_utf8(std::slice::from_raw_parts(ptr, len)) };
+    match body.ok().filter(|_| crate::enabled("MessageLogger")).and_then(with_logged) {
+        Some(new) => {
+            // kept until the next reply, in case the parsed messages point into it
+            static KEEP: Mutex<String> = Mutex::new(String::new());
+            let mut keep = KEEP.lock().unwrap_or_else(|e| e.into_inner());
+            *keep = new;
+            f(out, keep.as_ptr(), keep.len())
+        }
+        None => f(out, ptr, len),
+    }
+}
+
+/// Points the history request's `lea r8, [parser]` at `history_hook`.
+pub fn install_history(lea: usize, parser: usize) {
+    unsafe {
+        if lea == 0 || std::slice::from_raw_parts(lea as *const u8, 3) != [0x4c, 0x8d, 0x05] {
+            crate::log("MessageLogger: history loading changed; channels opened later lose deleted messages");
+            return;
+        }
+        let Some(j) = crate::fakenitro::near_jump(history_hook as *const () as usize) else { return };
+        let rel = j as i64 - (lea as i64 + 7);
+        if rel.abs() >= 1 << 31 {
+            return;
+        }
+        HISTORY_PARSE.store(parser, Ordering::Relaxed);
+        crate::write_mem(lea + 3, &(rel as i32).to_le_bytes());
+    }
+}
+
 fn with_history(text: &str, history: &[String]) -> String {
     let olds: Vec<String> = history.iter().map(|old| {
         let old = if old.trim().is_empty() { "(empty)" } else { old.as_str() };
@@ -282,7 +357,7 @@ static PENDING: Mutex<Vec<(usize, String)>> = Mutex::new(Vec::new());
 pub fn clear_history() {
     let mut l = logged();
     let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    for (id, channel, guild) in l.deleted.drain(..) {
+    for (id, channel, guild, _) in l.deleted.drain(..) {
         let g = guild.map_or(String::new(), |g| format!(",\"guild_id\":{}", json::quote(&g)));
         pending.push((MESSAGE_DELETE, format!("{{\"id\":{},\"channel_id\":{}{g}}}", json::quote(&id), json::quote(&channel))));
     }
@@ -343,14 +418,14 @@ fn message_logger(ev: usize, j: &str) -> Act {
             if (m.author == me && opt("ignoreSelf", false)) || !opt("logDeletes", true) || ignored(&m.json) {
                 return Act::Pass;
             }
-            if let Some(channel) = json::str_field(&m.json, "channel_id") {
-                l.deleted.push((id, channel, json::str_field(&m.json, "guild_id")));
-            }
             // every line gets the underline+strikethrough marker that redtext.rs turns into plain red text
             let text = json::str_field(&m.json, "content").unwrap_or_default();
             let red = text.lines().map(crate::redtext::mark).collect::<Vec<_>>().join("\n");
             let shown = with_history(&red, &m.history);
             let j = json::with_field(&m.json, "content", &json::quote(&shown));
+            if let Some(channel) = json::str_field(&m.json, "channel_id") {
+                l.deleted.push((id, channel, json::str_field(&m.json, "guild_id"), j.clone()));
+            }
             if m.author == me { Act::DeleteAsCreate(j) } else { Act::DeleteAsUpdate(j) }
         }
         MESSAGE_DELETE_BULK => if opt("logDeletes", true) { Act::Drop } else { Act::Pass },
@@ -600,5 +675,19 @@ mod tests {
     fn strips_history() {
         assert_eq!(strip_history("-# hi (edited)\nhello").as_deref(), Some("hello"));
         assert_eq!(strip_history("plain"), None);
+    }
+
+    #[test]
+    fn history_reply_gets_the_log_back() {
+        let mut l = Log::default();
+        l.map.insert("20".into(), Logged { json: String::new(), author: "1".into(), history: vec!["old".into()] });
+        l.deleted.push(("25".into(), "9".into(), None, r#"{"id":"25","channel_id":"9","content":"gone"}"#.into()));
+        l.deleted.push(("5".into(), "9".into(), None, r#"{"id":"5","channel_id":"9","content":"older"}"#.into()));
+        let body = r#"[{"id":"30","channel_id":"9","content":"a"},{"id":"20","channel_id":"9","content":"new"}]"#;
+        let out = merged(body, &l).unwrap();
+        let ids: Vec<String> = json::objects(&out).iter().filter_map(|m| json::str_field(m, "id")).collect();
+        assert_eq!(ids, ["30", "25", "20"]); // 5 is older than this page
+        assert!(json::objects(&out)[2].contains("old (edited)"));
+        assert_eq!(merged(r#"[{"id":"1","channel_id":"8","content":"x"}]"#, &l), None);
     }
 }

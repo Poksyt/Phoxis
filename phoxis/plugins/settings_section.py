@@ -37,7 +37,7 @@ FN_ORDER = ['plain', 'div', 'style1', 'style2', 'style3', 'spacing', 'spacing2',
             'node_new', 'node_style', 'icon_child', 'node_id',
             'privacy_capture', 'privacy_seen', 'privacy_set', 'host_child', 'asset_slot', 'image_source', 'img', 'img_any',
             'style_default', 'canvas_any', 'deferred_any', 'anchored', 'anchored_child', 'anchored_any',
-            'edit_text_call', 'edit_text']  # must match `enum F` in phoxis-dll/src/lib.rs
+            'edit_text_call', 'edit_text', 'history_lea', 'history_parse']  # must match `enum F` in phoxis-dll/src/lib.rs
 # after the function table: u32 count, then (u32 event index, u32 slot rva); must match `enum Ev` in phoxis-dll
 GATEWAY_EVENTS = ['READY', 'MESSAGE_DELETE', 'MESSAGE_DELETE_BULK', 'RELATIONSHIP_REMOVE', 'GUILD_DELETE', 'VOICE_STATE_UPDATE',
                   'MESSAGE_CREATE', 'MESSAGE_UPDATE', 'INITIAL_GUILD', 'GUILD_CREATE', 'RELATIONSHIP_ADD',
@@ -912,6 +912,28 @@ def _edit_text(exe):
     return site, site + 5 + struct.unpack_from('<i', exe, sites[0] + 1)[0]
 
 
+def _history_parse(exe):
+    """(lea site, parser): a channel's message history (ops/history.rs) is fetched through an http endpoints.rs
+    function, whose request helper parses the reply with `lea r8,[parser]; lea rcx,[rbp+x]; lea rdx,[rbp+y]; call
+    parse_body`. MessageLogger points that lea at its hook, which puts deleted messages and old versions back."""
+    def users(path):
+        return {_function(exe, pe.off_to_rva(exe, r))[0] for r in _code_refs(exe, _locations(exe, path))}
+
+    def callees(fn):
+        return {t for k, t in _leas_and_calls(exe, *_function(exe, fn)) if k == 'call'}
+    endpoints = users(b'http/src\\endpoints.rs')
+    fetch = {c for h in users(b'ops\\history.rs') for c in callees(h) if c in endpoints}
+    sites = []
+    for e in fetch:
+        for fn in callees(e):
+            b0, b1 = (pe.rva_to_off(exe, x) for x in _function(exe, fn))
+            sites += [b0 + m.start() for m in re.finditer(rb'\x4c\x8d\x05....\x48\x8d\x8d....\x48\x8d\x55.\xe8', exe[b0:b1], re.S)]
+    if len(set(sites)) != 1:
+        raise _unsupported('message history parser')
+    site = pe.off_to_rva(exe, sites[0])
+    return site, site + 7 + struct.unpack_from('<i', exe, sites[0] + 3)[0]
+
+
 def _direct_callers(exe, target):
     """Function start RVAs (from .pdata) of every direct `call rel32` to target (or to any of them, given a list)."""
     text = next(sec for sec in pe.headers(exe)[2] if sec[0].startswith(b'.text'))
@@ -1099,12 +1121,16 @@ def _add_phoxis_section(exe, plain):
         f['body_copy'] = f['body_copy_call'] + 5 + struct.unpack_from('<i', exe, sites[0] + 1)[0]
     def edit_text():
         f['edit_text_call'], f['edit_text'] = _edit_text(exe)
+
+    def history():
+        f['history_lea'], f['history_parse'] = _history_parse(exe)
     def frame_encode():
         f['frame_encode'] = _frame_encoder(exe)
     for name, find, keys in [('TypingTweaks', typing_route, ['typing_route']), ('IgnoreActivities and CustomRPC', frame_encode, ['frame_encode']),
                              ('CustomIdle', afk_timeout, ['afk_timeout']), ('TypingTweaks names', typing_names, ['typing_names']),
                              ('Red deleted messages', line_shape, ['line_shape']), ('FakeNitro sending', body_copy, ['body_copy_call', 'body_copy']),
-                             ('Clean edit box', edit_text, ['edit_text_call', 'edit_text'])]:
+                             ('Clean edit box', edit_text, ['edit_text_call', 'edit_text']),
+                             ('MessageLogger in channels opened later', history, ['history_lea', 'history_parse'])]:
         _optional(name, find, f, keys)
     f['alloc'] = _alloc(exe, f['on_click'])
     table, load, exit_ = _page_switch(exe)

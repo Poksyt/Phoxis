@@ -53,9 +53,9 @@ enum F {
     SciRoute, MetricsRoute, Dsn1, Dsn2, SciEvent, TrustLink, DangerExt,
     NodeNew, NodeStyle, IconChild, NodeId,
     PrivacyCapture, PrivacySeen, PrivacySet, HostChild, AssetSlot, ImageSource, Img, ImgAny,
-    StyleDefault, CanvasAny, DeferredAny, Anchored, AnchoredChild, AnchoredAny, EditTextCall, EditText,
+    StyleDefault, CanvasAny, DeferredAny, Anchored, AnchoredChild, AnchoredAny, EditTextCall, EditText, HistoryLea, HistoryParse,
 }
-const F_COUNT: usize = F::EditText as usize + 1;
+const F_COUNT: usize = F::HistoryParse as usize + 1;
 const GITHUB: &str = "https://github.com/Poksyt/Phoxis";
 const PAGE_PHOXIS: u8 = 22;
 const PAGE_BACKUP: u8 = 24;
@@ -595,7 +595,7 @@ fn no_op(_: bool) {}
 
 pub(crate) unsafe fn write_mem(addr: usize, bytes: &[u8]) {
     // a feature the installer didn't find in this Discord has rva 0, so its address is the exe's header: skip it
-    if host().is_some_and(|h| addr < h.base + 0x1000) {
+    if host().is_some_and(|h| (h.base..h.base + 0x1000).contains(&addr)) {
         return;
     }
     let mut old = 0;
@@ -1208,6 +1208,7 @@ pub extern "system" fn DllMain(_: *mut c_void, reason: u32, _: *mut c_void) -> i
         redtext::install(at(F::LineShape));
         fakenitro::install(at(F::BodyCopyCall), at(F::BodyCopy));
         gateway::install_edit_text(at(F::EditTextCall), at(F::EditText));
+        gateway::install_history(at(F::HistoryLea), at(F::HistoryParse));
         relationships::install(at(F::ReadySlot));
         gameactivity::install();
         icons::install();
