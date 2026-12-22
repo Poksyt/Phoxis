@@ -58,6 +58,21 @@
   "ref": "a6ae4c0",
   "new": "cf815c0"
  },
+ "glyph_layers": {
+  "kind": "fn",
+  "ref": "e80b9c0",
+  "new": "ee64810"
+ },
+ "glyph_bounds": {
+  "kind": "fn",
+  "ref": "e8423f0",
+  "new": "ee857f0"
+ },
+ "glyph_raster": {
+  "kind": "fn",
+  "ref": "e83f640",
+  "new": "ee82a40"
+ },
  "body_copy": {
   "kind": "fn",
   "ref": "ac88020",

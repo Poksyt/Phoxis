@@ -12,6 +12,7 @@ mod backup;
 mod blockupdates;
 mod dblclick;
 mod emoji;
+mod emojifont;
 pub(crate) mod filterbar;
 mod fakenitro;
 mod gameactivity;
@@ -45,7 +46,7 @@ extern "system" {
 #[repr(usize)]
 enum F {
     Plain, Div, Heading, Body, ChildText, ChildDiv,
-    Button, AnyEl, TypingRoute, FrameEncode, LoginEncodeCall, Alloc, IdleLimit, IdleLimitPoll, TypingNames, LineShape, GuildVersions, BodyCopyCall, BodyCopy,
+    Button, AnyEl, TypingRoute, FrameEncode, LoginEncodeCall, Alloc, IdleLimit, IdleLimitPoll, TypingNames, LineShape, GlyphLayers, GlyphBounds, GlyphRaster, GuildVersions, BodyCopyCall, BodyCopy,
     TextCol, SwitchNew, SwitchOnClick, SwitchEl, ChildButton, ChildEl, StyleOf, PanelChild,
     ReadySlot, StreamAllowed, NitroThemes, NitroThemeEditor, NitroIcons, CallIdle, VolScale, VolClamp,
     SciRoute, MetricsRoute, Dsn1, Dsn2, SciEvent, TrustLink, DangerExt,
@@ -1247,6 +1248,9 @@ pub extern "system" fn DllMain(_: *mut c_void, reason: u32, _: *mut c_void) -> i
         frames::install_login(at(F::LoginEncodeCall));
         dblclick::start();
         redtext::install(at(F::LineShape));
+        if off(F::GlyphLayers) != 0 {
+            emojifont::install([at(F::GlyphLayers), at(F::GlyphBounds), at(F::GlyphRaster)]);
+        }
         gateway::full_servers(at(F::GuildVersions));
         fakenitro::install(at(F::BodyCopyCall), at(F::BodyCopy));
         gateway::install_edit_text(at(F::EditTextCall), at(F::EditText));

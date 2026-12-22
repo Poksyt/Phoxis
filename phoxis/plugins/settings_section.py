@@ -27,7 +27,7 @@ PAGE_PANEL_HOST = 201  # pseudo page: phoxis_page(out, 201, host, card) adds Med
 SECTION = '.phoxis'
 DLL, DLL_ENTRY = 'phoxis.dll', 'phoxis_page'
 FN_ORDER = ['plain', 'div', 'heading', 'body', 'child_text', 'child_div',
-            'button', 'any_el', 'typing_route', 'frame_encode', 'login_encode_call', 'alloc', 'idle_limit', 'idle_limit_poll', 'typing_names', 'line_shape', 'guild_versions', 'body_copy_call', 'body_copy',
+            'button', 'any_el', 'typing_route', 'frame_encode', 'login_encode_call', 'alloc', 'idle_limit', 'idle_limit_poll', 'typing_names', 'line_shape', 'glyph_layers', 'glyph_bounds', 'glyph_raster', 'guild_versions', 'body_copy_call', 'body_copy',
             'text_col', 'switch_new', 'switch_on_click', 'switch_el', 'child_button', 'child_el', 'style_of', 'panel_child',
             'ready_slot', 'stream_allowed', 'nitro_themes', 'nitro_theme_editor', 'nitro_icons', 'call_idle', 'vol_scale', 'vol_clamp',
             'sci_route', 'metrics_route', 'dsn1', 'dsn2', 'sci_event', 'trust_link', 'danger_ext',
@@ -57,6 +57,7 @@ FEATURES = {
     'CustomIdle': ['idle_limit', 'idle_limit_poll'],
     'TypingTweaks': ['typing_names'],
     'Red deleted messages': ['line_shape'],
+    'Emoji in names with another emoji font': ['glyph_layers', 'glyph_bounds', 'glyph_raster'],
     'Server, channel and emoji names at login': ['guild_versions'],
     'FakeNitro sending': ['body_copy_call', 'body_copy'],
     'FakeNitro stream quality': ['stream_allowed'],
