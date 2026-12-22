@@ -51,7 +51,10 @@ fn light_theme() -> bool {
 }
 
 pub fn set_mute_rect(r: [i32; 4]) {
-    *MUTE.lock().unwrap_or_else(|e| e.into_inner()) = Some((r, std::time::Instant::now()));
+    let before = MUTE.lock().unwrap_or_else(|e| e.into_inner()).replace((r, std::time::Instant::now()));
+    if before.is_none() {
+        crate::theme::settings_changed(); // what was drawn until now had no colour to go by
+    }
 }
 
 /// Whether the screen point is on the button: None while the mic's place isn't known (recently).

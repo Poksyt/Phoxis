@@ -23,6 +23,8 @@ const SIZES: &[(&str, &str)] = &[
 
 pub const OPTIONS: &[crate::Opt] = &[
     crate::opt("streamQuality", "Every Go Live quality\nAll resolutions and 60 fps, with or without Nitro", crate::Kind::Toggle(true)),
+    crate::opt("themes", "Color themes and custom themes\nOnly you see them", crate::Kind::Toggle(true)),
+    crate::opt("appIcons", "App icons\nOnly you see them", crate::Kind::Toggle(true)),
     crate::opt("nitro", "Your Nitro", crate::Kind::Choice(&[("From your account", "auto"), ("None", "0"), ("Nitro Basic", "3"), ("Nitro Classic", "1"), ("Nitro", "2")])),
     crate::opt("enableEmojiBypass", "Send emoji you can't use as image links", crate::Kind::Toggle(true)),
     crate::opt("emojiSize", "Emoji size", crate::Kind::Choice(&[("48 px", "48"), ("16 px", "16"), ("32 px", "32"), ("56 px", "56"), ("64 px", "64"), ("96 px", "96"), ("128 px", "128"), ("160 px", "160"), ("256 px", "256"), ("512 px", "512"), ("1024 px", "1024")])),
@@ -119,7 +121,7 @@ pub fn on_frame(frame: &str) {
     }
 }
 
-// ---- Go Live quality and Nitro-only client features: two small code patches ----
+// ---- Go Live quality, themes and app icons: small code patches ----
 
 /// Patches `len` bytes at `addr` (after checking they still are `expect`), or puts them back.
 unsafe fn patch(addr: usize, expect: &[u8], new: &[u8], on: bool, what: &str) {
@@ -135,17 +137,32 @@ unsafe fn patch(addr: usize, expect: &[u8], new: &[u8], on: bool, what: &str) {
     crate::write_mem(addr, to);
 }
 
+/// Turns the call at `site`, a check that returns a bool and does nothing else, into `mov eax, 1`, or puts it back.
+unsafe fn say_yes(site: usize, on: bool) {
+    const YES: [u8; 5] = [0xb8, 1, 0, 0, 0];
+    static CALLS: Mutex<Vec<(usize, [u8; 5])>> = Mutex::new(Vec::new());
+    let mut calls = CALLS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = *(site as *const [u8; 5]);
+    if on && now[0] == 0xe8 {
+        calls.push((site, now));
+        crate::write_mem(site, &YES);
+    } else if let (false, Some(at)) = (on, calls.iter().position(|c| c.0 == site)) {
+        crate::write_mem(site, &calls.remove(at).1);
+    }
+}
+
 /// Go Live's one "may you stream this quality" check always says yes, so every resolution and 60 fps can be picked and
-/// the preset lists (1440p60 first for Smoother video, source for Clearer text) take their best entry. And
-/// PremiumCapabilities::new is told your tier is Nitro (client themes, app icons, ...).
+/// the preset lists (1440p60 first for Smoother video, source for Clearer text) take their best entry.
+/// Themes and app icons: Discord lists what your Nitro includes, asking once per feature; those two answers become yes
+/// (the theme editor asks once more by itself). The rest of the list, like the upload size, stays what the server allows.
 pub fn apply(_: bool) {
     let on = crate::enabled("FakeNitro");
     unsafe {
         // push rsi; push rdi; push rbp; push rbx  ->  mov al, 1; ret
         patch(crate::at(crate::F::StreamAllowed), &[0x56, 0x57, 0x55, 0x53], &[0xb0, 0x01, 0xc3, 0x90], on && opt("streamQuality", true), "the stream quality check");
-        // mov r15d, edx (tier)  ->  mov r15b, 2 (callers pass 0..3, so the upper bits are zero either way)
-        // shortcut: no Nitro-only client features (PremiumCapabilities): `mov r15b,2` in place of `mov r15d,edx` left the
-        // tier register's upper bytes as garbage and corrupted memory; needs a 6-byte write via a stub, not done yet
+        for (site, key) in [(crate::F::NitroThemes, "themes"), (crate::F::NitroThemeEditor, "themes"), (crate::F::NitroIcons, "appIcons")] {
+            say_yes(crate::at(site), on && opt(key, true));
+        }
     }
 }
 
@@ -269,17 +286,21 @@ extern "system" {
     fn VirtualAlloc(addr: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut u8;
 }
 
-/// Executable memory within reach of a rel32 from Discord's code, holding `jmp [rip+0]; target`.
+/// `jmp [rip+0]; target` in memory from `near_page`.
 pub(crate) unsafe fn near_jump(target: usize) -> Option<usize> {
+    let p = near_page()?;
+    std::ptr::copy_nonoverlapping(crate::frames::abs_jmp(target).as_ptr(), p, 14);
+    Some(p as usize)
+}
+
+/// A page of executable memory within reach of a rel32 from Discord's code.
+pub(crate) unsafe fn near_page() -> Option<*mut u8> {
     let (sec, size) = crate::section(b".phoxis\0")?;
     let start = (sec + size + 0xffff) & !0xffff;
     for k in 0..0x4000 {
         let p = VirtualAlloc((start + k * 0x10000) as *mut c_void, 0x1000, 0x3000, 0x40);
         if !p.is_null() {
-            let mut code = [0xff, 0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-            code[6..].copy_from_slice(&target.to_le_bytes());
-            std::ptr::copy_nonoverlapping(code.as_ptr(), p, 14);
-            return Some(p as usize);
+            return Some(p);
         }
     }
     None
@@ -393,5 +414,16 @@ mod tests {
         assert_eq!(fake_emoji(url_of("[Aaro](https://cdn.discordapp.com/emojis/123.webp?size=48&name=Aaro&lossless=true)")), Some(("123".into(), false)));
         assert_eq!(fake_sticker("https://media.discordapp.net/stickers/99.png?size=160"), Some("99".into()));
         assert_eq!(param("https://x/y.webp?size=48&name=Aaro", "name"), Some("Aaro"));
+    }
+
+    #[test]
+    fn says_yes_and_puts_the_call_back() {
+        let code = Box::leak(Box::new([0xe8u8, 1, 2, 3, 4, 0x90]));
+        let site = code.as_ptr() as usize;
+        let now = || unsafe { *(site as *const [u8; 6]) };
+        for on in [false, true, true, false, false, true, false] {
+            unsafe { say_yes(site, on) };
+            assert_eq!(now(), if on { [0xb8, 1, 0, 0, 0, 0x90] } else { [0xe8, 1, 2, 3, 4, 0x90] });
+        }
     }
 }

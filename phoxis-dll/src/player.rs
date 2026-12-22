@@ -141,6 +141,9 @@ pub fn set_panel(account: [i32; 4], settings: [i32; 4], mute_top: i32, on_top: b
     }
     *PANEL.lock().unwrap_or_else(|e| e.into_inner()) = Some((rel, on_top));
     repaint();
+    if on_top && crate::gameactivity::mute_rect().is_none() {
+        crate::dblclick::ask(&format!("rect {}", owner as usize)); // the card's colour is read there (theme.rs)
+    }
 }
 
 fn start_helper() {

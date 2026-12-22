@@ -45,9 +45,9 @@ extern "system" {
 #[repr(usize)]
 enum F {
     Plain, Div, Heading, Body, ChildText, ChildDiv,
-    Button, AnyEl, TypingRoute, FrameEncode, Alloc, AfkTimeout, TypingNames, LineShape, GuildVersions, BodyCopyCall, BodyCopy,
+    Button, AnyEl, TypingRoute, FrameEncode, LoginEncodeCall, Alloc, IdleLimit, IdleLimitPoll, TypingNames, LineShape, GuildVersions, BodyCopyCall, BodyCopy,
     TextCol, SwitchNew, SwitchOnClick, SwitchEl, ChildButton, ChildEl, StyleOf, PanelChild,
-    ReadySlot, StreamAllowed, CallIdle, VolScale, VolClamp,
+    ReadySlot, StreamAllowed, NitroThemes, NitroThemeEditor, NitroIcons, CallIdle, VolScale, VolClamp,
     SciRoute, MetricsRoute, Dsn1, Dsn2, SciEvent, TrustLink, DangerExt,
     NodeNew, NodeStyle, IconChild, NodeId,
     PrivacySeen, PrivacySet, SessionOf, SessionIds, HostChild, AssetSlot, ImageSource, Img, ImgAny,
@@ -311,7 +311,7 @@ const PLUGINS: &[Plugin] = &[
     Plugin { name: "SilentTyping", description: "Others don't see \"is typing...\" when you type.", apply: silent_typing, options: &[] },
     Plugin {
         name: "CustomIdle",
-        description: "Go idle after CustomIdle.minutes without input (default 10; 0 = never away).",
+        description: "Shows you as Idle after the time you choose without input, instead of Discord's 10 minutes. It can also be never.",
         apply: custom_idle,
         options: &[opt("minutes", "Idle after\nHow long without mouse or keyboard input before you show as Idle. 0 never goes idle", Kind::Slider(0.0, 60.0, 5.0, 10.0, " min"))],
     },
@@ -413,7 +413,7 @@ const PLUGINS: &[Plugin] = &[
     },
     Plugin {
         name: "FakeNitro",
-        description: "Send emoji and stickers you can\'t use as image links, see such links as the real thing, and use every Go Live quality.",
+        description: "Send emoji and stickers you can\'t use as image links, see such links as the real thing, and use every Go Live quality, color theme and app icon.",
         apply: fakenitro::apply,
         options: fakenitro::OPTIONS,
     },
@@ -464,21 +464,38 @@ const PLUGINS: &[Plugin] = &[
     },
 ];
 
-/// Phoenix marks you away ("afk") after min(your AFK setting, 10 min) without input: one function returns that in ms.
-/// CustomIdle makes it return its own value, and frames.rs shows you as idle while away.
+/// Discord's idle clock is a task that loads its limit (10 minutes) every time it wakes up and compares it with the time
+/// since your last input: once for input it was told about, once for the input it asks Windows for. CustomIdle loads its
+/// own number in both places instead, so Discord itself goes idle at the chosen minute.
 fn custom_idle(on: bool) {
-    if off(F::AfkTimeout) == 0 {
+    // each place: the two instructions there (8 bytes), and what a stub runs instead: `mov esi/edi, ms` and the other one
+    const PLACES: [(F, [u8; 8], [u8; 10], usize); 2] = [
+        (F::IdleLimit, [0x48, 0x8b, 0x70, 0x20, 0x4c, 0x8b, 0x70, 0x48], [0xbe, 0, 0, 0, 0, 0x4c, 0x8b, 0x70, 0x48, 0xc3], 1),
+        (F::IdleLimitPoll, [0x4c, 0x8b, 0x68, 0x08, 0x48, 0x8b, 0x78, 0x20], [0x4c, 0x8b, 0x68, 0x08, 0xbf, 0, 0, 0, 0, 0xc3], 5),
+    ];
+    static STUBS: OnceLock<Option<usize>> = OnceLock::new();
+    if off(F::IdleLimit) == 0 {
         return;
     }
-    static ORIGINAL: OnceLock<[u8; 6]> = OnceLock::new();
-    let original = *ORIGINAL.get_or_init(|| unsafe { *(at(F::AfkTimeout) as *const [u8; 6]) });
-    let mut code = original;
-    if on {
-        let ms = idle_minutes().map_or(0x7fff_ffff, |m| (m * 60_000).min(0x7fff_ffff)) as u32; // never: ~24 days
-        code = [0xb8, 0, 0, 0, 0, 0xc3]; // mov eax, ms; ret
-        code[1..5].copy_from_slice(&ms.to_le_bytes());
+    let Some(stubs) = *STUBS.get_or_init(|| unsafe { fakenitro::near_page() }.map(|p| p as usize)) else {
+        return log("CustomIdle: no memory near Discord's code; off");
+    };
+    let ms = idle_minutes().map_or(0x7fff_ffff, |m| (m * 60_000).min(0x7fff_ffff)) as u32; // never: ~24 days
+    for (n, (place, original, mut code, number)) in PLACES.into_iter().enumerate() {
+        let (site, stub) = (at(place), stubs + 32 * n);
+        code[number..number + 4].copy_from_slice(&ms.to_le_bytes());
+        let mut call = [0xe8, 0, 0, 0, 0, 0x0f, 0x1f, 0]; // call stub; nop
+        call[1..5].copy_from_slice(&((stub as i64 - (site as i64 + 5)) as i32).to_le_bytes());
+        unsafe {
+            let now = *(site as *const [u8; 8]);
+            if now != original && now != call {
+                log("CustomIdle: the idle clock changed; left alone");
+                return;
+            }
+            std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, code.len());
+            write_mem(site, if on { &call } else { &original });
+        }
     }
-    unsafe { write_mem(at(F::AfkTimeout), &code) }
 }
 
 /// The typing indicator names 1-3 typers and says "Several people are typing..." above that (`cmp rax, 3` on
@@ -1227,6 +1244,7 @@ pub extern "system" fn DllMain(_: *mut c_void, reason: u32, _: *mut c_void) -> i
     if reason == 1 && host().is_some() {
         gateway::install(&host().unwrap().gateway);
         frames::install(at(F::FrameEncode));
+        frames::install_login(at(F::LoginEncodeCall));
         dblclick::start();
         redtext::install(at(F::LineShape));
         gateway::full_servers(at(F::GuildVersions));

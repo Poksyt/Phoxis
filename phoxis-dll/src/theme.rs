@@ -1,6 +1,7 @@
 //! The colour behind the user panel, read off the screen, for what Phoxis draws there (GameActivityToggle's button,
 //! MediaPlayer's card). Discord has many themes (light, dark, Nitro gradients), so the colour actually shown is used.
-//! Read once when the panel is first found, and again only when Discord's settings change (the theme is one of them).
+//! Read when the panel is first found and in the seconds after, and again only when Discord's settings change (the
+//! theme is one of them).
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -20,14 +21,16 @@ pub fn light() -> bool {
     panel_color().is_some_and(|c| (c & 0xff) * 299 + (c >> 8 & 0xff) * 587 + (c >> 16 & 0xff) * 114 > 128_000)
 }
 
-/// Discord's settings changed (USER_SETTINGS_PROTO_UPDATE): once Discord has drawn the new theme, read the colour
+/// Discord's settings changed (USER_SETTINGS_PROTO_UPDATE), or the panel was just found: once Discord has drawn the new theme, read the colour
 /// again and redraw if it differs.
 pub fn settings_changed() {
     std::thread::spawn(|| {
-        std::thread::sleep(std::time::Duration::from_millis(500));
-        let old = COLOR.load(Ordering::Relaxed);
-        if sample().is_some_and(|c| c != old) {
-            crate::native::redraw();
+        for wait in [500, 1500, 3000] {
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            let old = COLOR.load(Ordering::Relaxed);
+            if sample().is_some_and(|c| c != old) {
+                crate::native::redraw();
+            }
         }
     });
 }

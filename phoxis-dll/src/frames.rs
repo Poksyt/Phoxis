@@ -1,6 +1,6 @@
 //! Outgoing gateway frames. Phoenix turns every gateway command into its JSON frame with one function,
-//! `encode(out: &mut Vec<u8>, cmd)`. We hook its entry and edit presence frames (op 3) after it runs:
-//! IgnoreActivities removes activities, CustomRPC (without an app id) adds one.
+//! `encode(out: &mut Vec<u8>, cmd)`. We hook its entry and edit your presence after it runs, in presence frames (op 3)
+//! and in the login (op 2, which has it too, so a reconnect during a game would show it): IgnoreActivities removes activities, CustomRPC (without an app id) adds one.
 use std::ffi::c_void;
 
 use crate::json;
@@ -59,17 +59,54 @@ extern "C" fn hook(out: *mut RVec, cmd: *mut c_void) -> *mut RVec {
     let original: Encode = unsafe { std::mem::transmute(ORIGINAL) };
     let r = original(out, cmd);
     unsafe {
-        let v = &mut *out;
-        let frame = std::str::from_utf8(std::slice::from_raw_parts(v.ptr, v.len)).unwrap_or("");
+        let frame = text(&*out);
         crate::fakenitro::on_frame(frame);
         if frame.starts_with("{\"op\":3,") {
-            if let Some(new) = rewrite_presence(frame) {
-                crate::log(&format!("frames: sent presence {}", new.chars().take(300).collect::<String>()));
-                set(v, new.as_bytes());
-            }
+            edit_presence(&mut *out);
         }
     }
     r
+}
+
+unsafe fn text(v: &RVec) -> &str {
+    std::str::from_utf8(std::slice::from_raw_parts(v.ptr, v.len)).unwrap_or("")
+}
+
+unsafe fn edit_presence(v: &mut RVec) {
+    let frame = text(v);
+    if let Some(new) = rewrite_presence(frame) {
+        let count = |f: &str| presence(f).map_or(0, |(a, b)| json::array_objects(&f[a..b], "activities").len());
+        crate::log(&format!("frames: presence with {} activities instead of {}", count(&new), count(frame)));
+        set(v, new.as_bytes());
+    }
+}
+
+/// `encode_login(out, op, &login)`, the login frame's own encoder.
+type EncodeLogin = extern "C" fn(*mut RVec, u8, *mut c_void) -> *mut RVec;
+static mut LOGIN: usize = 0;
+
+extern "C" fn login_hook(out: *mut RVec, op: u8, login: *mut c_void) -> *mut RVec {
+    unsafe {
+        let original: EncodeLogin = std::mem::transmute(LOGIN);
+        let r = original(out, op, login);
+        edit_presence(&mut *out);
+        r
+    }
+}
+
+/// Points the call of the login's encoder at `login_hook`.
+pub fn install_login(call: usize) {
+    unsafe {
+        if *(call as *const u8) != 0xe8 {
+            return; // not found; the installer's log says so
+        }
+        let Some(jump) = crate::fakenitro::near_jump(login_hook as *const () as usize) else {
+            return crate::log("frames: no memory near Discord's code; the login's activities stay as they are");
+        };
+        let next = call as i64 + 5;
+        LOGIN = (next + *((call + 1) as *const i32) as i64) as usize;
+        crate::write_mem(call + 1, &((jump as i64 - next) as i32).to_le_bytes());
+    }
 }
 
 /// Replaces the vector's contents: in place when it fits, else in a new buffer from Discord's allocator (Discord
@@ -88,65 +125,81 @@ unsafe fn set(v: &mut RVec, bytes: &[u8]) {
     v.len = bytes.len();
 }
 
-/// The frame with its `d.activities` array rebuilt, or None to leave it unchanged.
+/// Where a frame's presence object is: `d` of op 3, `d.presence` of the login (op 2).
+fn presence(frame: &str) -> Option<(usize, usize)> {
+    let (d0, d1) = json::field_span(frame, "d")?;
+    if !frame.starts_with("{\"op\":2,") {
+        return Some((d0, d1));
+    }
+    json::field_span(&frame[d0..d1], "presence").map(|(a, b)| (d0 + a, d0 + b))
+}
+
+/// Whether IgnoreActivities hides the activity. Types: 0 playing, 1 streaming, 2 listening, 3 watching, 4 custom status
+/// (always kept), 5 competing; Playing is on unless switched off, the rest are off unless switched on.
+fn ignored(activity: &str, option: impl Fn(&str) -> Option<String>) -> bool {
+    let (key, default) = match json::raw_field(activity, "type").as_deref() {
+        Some("0") => ("playing", true),
+        Some("1") => ("streaming", false),
+        Some("2") => ("listening", false),
+        Some("3") => ("watching", false),
+        Some("5") => ("competing", false),
+        _ => return false,
+    };
+    let name = json::str_field(activity, "name").unwrap_or_default().trim().to_lowercase();
+    option(key).map_or(default, |v| v == "1")
+        || option("names").is_some_and(|names| names.split(',').any(|n| !n.trim().is_empty() && n.trim().to_lowercase() == name))
+}
+
+/// The frame with its presence's activities rebuilt, or None to leave it unchanged.
 pub fn rewrite_presence(frame: &str) -> Option<String> {
     let ignore = crate::enabled("IgnoreActivities");
     let no_games = crate::gameactivity::hides_games(); // GameActivityToggle: the panel button hides detected games
     let inject = crate::rpc::gateway_activity();
-    let (d0, d1) = json::field_span(frame, "d")?;
-    let d = &frame[d0..d1];
-    // CustomIdle: while Phoenix reports you away, show idle (Discord's classic auto-idle)
-    let idle = crate::enabled("CustomIdle")
-        && json::raw_field(d, "afk").as_deref() == Some("true")
-        && json::str_field(d, "status").as_deref() == Some("online");
-    let frame = if idle { frame.replacen("\"status\":\"online\"", "\"status\":\"idle\"", 1) } else { frame.to_string() };
     if !ignore && !no_games && inject.is_none() {
-        return idle.then_some(frame);
+        return None;
     }
-    let frame = frame.as_str();
-    let (d0, d1) = json::field_span(frame, "d")?;
-    let d = &frame[d0..d1];
-    let (a0, a1) = json::field_span(d, "activities")?;
-    let names: Vec<String> = crate::option("IgnoreActivities.names")
-        .unwrap_or_default()
-        .split(',')
-        .map(|n| n.trim().to_lowercase())
-        .filter(|n| !n.is_empty())
-        .collect();
-    // activity types: 0 playing, 1 streaming, 2 listening, 3 watching, 4 custom status, 5 competing; Playing is on
-    // unless switched off in the popup, the rest are off unless switched on
-    let hide_type = |t: &str| {
-        let (key, default) = match t {
-            "0" => ("playing", true),
-            "1" => ("streaming", false),
-            "2" => ("listening", false),
-            "3" => ("watching", false),
-            "5" => ("competing", false),
-            _ => return false,
-        };
-        crate::option(&format!("IgnoreActivities.{key}")).map_or(default, |v| v == "1")
-    };
-    let mut kept: Vec<String> = json::array_objects(d, "activities")
+    let (p0, p1) = presence(frame)?;
+    let (a0, a1) = json::field_span(&frame[p0..p1], "activities")?;
+    let mut kept: Vec<String> = json::array_objects(&frame[p0..p1], "activities")
         .into_iter()
-        .filter(|a| {
-            let kind = json::raw_field(a, "type").unwrap_or_default();
-            if no_games && kind == "0" {
-                return false;
-            }
-            if !ignore || kind == "4" {
-                return true;
-            }
-            let name = json::str_field(a, "name").unwrap_or_default().to_lowercase();
-            !(hide_type(&kind) || names.contains(&name))
-        })
+        .filter(|a| !(no_games && json::raw_field(a, "type").as_deref() == Some("0")))
+        .filter(|a| !(ignore && ignored(a, |key| crate::option(&format!("IgnoreActivities.{key}")))))
         .map(str::to_string)
         .collect();
     kept.extend(inject);
-    Some(format!("{}[{}]{}", &frame[..d0 + a0], kept.join(","), &frame[d0 + a1..]))
+    Some(format!("{}[{}]{}", &frame[..p0 + a0], kept.join(","), &frame[p0 + a1..]))
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_what_is_asked() {
+        // the fields Discord really sends; the inner "type" and "name" must not count
+        let a = |kind: u8, name: &str| format!(r#"{{"name":"{name}","type":{kind},"state":"s","details":"\"type\":4","application_id":"1","metadata":{{"type":4,"name":"x"}},"platform":"desktop"}}"#);
+        let keys = ["playing", "streaming", "listening", "watching", "competing"];
+        for (n, kind) in [0u8, 1, 2, 3, 5].into_iter().enumerate() {
+            assert_eq!(ignored(&a(kind, "Game"), |_| None), kind == 0); // out of the box
+            for on in keys {
+                assert_eq!(ignored(&a(kind, "Game"), |k| Some(if k == "names" { "" } else if k == on { "1" } else { "0" }.into())), on == keys[n]);
+            }
+            let by_name = |k: &str| Some(if k == "names" { "Other, GAME ,," } else { "0" }.to_string());
+            assert!(ignored(&a(kind, "Game"), by_name) && !ignored(&a(kind, "Game 2"), by_name) && !ignored(&a(kind, ""), by_name));
+        }
+        assert!(!ignored(&a(4, "Game"), |k| Some(if k == "names" { "game" } else { "1" }.into())));
+    }
+
+    #[test]
+    fn finds_the_presence() {
+        let p = r#"{"status":"online","since":0,"activities":[],"afk":false}"#;
+        for f in [format!(r#"{{"op":3,"d":{p}}}"#), format!(r#"{{"op":2,"d":{{"token":"t","properties":{{"presence":1}},"presence":{p},"compress":false}}}}"#)] {
+            let (a, b) = presence(&f).unwrap();
+            assert_eq!(&f[a..b], p);
+        }
+        assert!(presence(r#"{"op":2,"d":{"token":"t"}}"#).is_none());
+    }
+
     #[test]
     fn rebuilds_activities() {
         let f = r#"{"op":3,"d":{"status":"online","since":0,"activities":[{"type":4,"name":"Custom Status","state":"hi"},{"type":0,"name":"Game"}],"afk":false}}"#;

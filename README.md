@@ -25,7 +25,7 @@ Your settings are saved in `%APPDATA%\Phoxis\settings.json`. **Settings → Phox
 
 - **EmojiReplace** swaps Twemoji for Apple emoji in messages, the message box and the emoji picker (up to Emoji 17 / iOS 26.4). Restart Discord after toggling it.
 - **SilentTyping** stops other people from seeing "is typing..." when you type.
-- **CustomIdle** sets you to Idle once you've gone a number of minutes without input. You choose the number, and 0 means never. Phoenix itself only marks you away for notifications.
+- **CustomIdle** sets you to Idle once you've gone a number of minutes without input. You choose the number (up to 60), and 0 means never. Without it, Discord always does it after 10 minutes.
 - **IgnoreActivities** hides activities from your status, either by type (Playing, Streaming, Listening, Watching, Competing) or by name. Your custom status is never hidden.
 - **DoubleClickToReply** does what it says. Double-click a message's text and you're replying to it. Double-click your own message and you can edit it instead, if you turn that on.
 - **MessageLogger** keeps deleted messages and shows them as red text. If someone edits a message, the earlier versions show up in small gray text above it (or below, if you'd rather). This also works for chats you don't have open: the deleted or edited message is there when you go to them. It works on your own messages too, and when you edit one of them the edit box only has the current text. The history starts fresh when Discord restarts, unless you turn on **Keep after restart**. You can leave out your own messages, bots, webhooks or certain users, channels and servers, and clear the log.
@@ -34,7 +34,7 @@ Your settings are saved in `%APPDATA%\Phoxis\settings.json`. **Settings → Phox
 - **VcNarrator** has Windows speech say who joins, leaves or moves in your voice channel, and when you mute or deafen. You can pick any voice installed on your PC and choose what it announces.
 - **MediaPlayer** shows what's playing above your user panel: the cover, title, artist, a progress bar you can drag, previous / play / next, shuffle, repeat, the app's volume and a button that opens the app. It works with Cider, Spotify and anything else Windows sees playing. Cider asks once to let Phoxis in, and Phoxis remembers the answer.
 - **GameActivityToggle** puts a game controller button next to your mic. Click it to turn Discord's "Share my activity" setting on or off, and it stays in sync if you flip that setting yourself.
-- **FakeNitro** sends emoji and stickers you can't use as image links, shows those links as the real thing, and unlocks every Go Live quality.
+- **FakeNitro** sends emoji and stickers you can't use as image links, shows those links as the real thing, and unlocks every Go Live quality, color theme, custom theme and app icon. Only you see the themes and icons.
 - **NoTrack** blocks Discord's analytics, metrics and Sentry crash reports.
 - **BlockUpdates** stops Discord from updating. No green update arrow, and nothing gets installed when you restart. Turn it off when you want to update again. Uninstalling Phoxis turns it off too, so Discord can't get stuck on an old version.
 - **AlwaysTrust** opens links and files without the "untrusted domain" and "suspicious file" popups.

@@ -44,6 +44,10 @@
   "ref": "e8abc30",
   "new": "f1bd190"
  },
+ "login_encode_call": {
+  "kind": "at",
+  "new": "f1c81fd"
+ },
  "alloc": {
   "kind": "fn",
   "ref": "75653b0",
@@ -103,6 +107,21 @@
   "kind": "fn",
   "ref": "ba26540",
   "new": "cdf6070"
+ },
+ "nitro_themes": {
+  "kind": "at",
+  "ref": "b82c7c4",
+  "new": "ccad845"
+ },
+ "nitro_theme_editor": {
+  "kind": "at",
+  "ref": "f0a0cb2",
+  "new": "107f7088"
+ },
+ "nitro_icons": {
+  "kind": "at",
+  "ref": "b82c7da",
+  "new": "ccad85e"
  },
  "call_idle": {
   "kind": "fn",
@@ -224,10 +243,13 @@
   "ref": "c8334a0",
   "new": "c8601f0"
  },
- "afk_timeout": {
-  "kind": "fn",
-  "ref": "c6ec6d0",
-  "new": "c7b4c50"
+ "idle_limit": {
+  "kind": "at",
+  "new": "c4f060b"
+ },
+ "idle_limit_poll": {
+  "kind": "at",
+  "new": "c4f04c5"
  },
  "page_view": {
   "kind": "end",
