@@ -321,6 +321,11 @@ fn animate_notices() {
     });
 }
 
+/// The host's bounds, once known.
+pub fn host_bounds_now() -> [f32; 4] {
+    HOST.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or([0.0; 4])
+}
+
 /// The notices as one element for the host: a column pinned to the window's bottom right, painted on top.
 pub fn notice_stack(ui: &mut Ui, bg: [f32; 4]) -> Option<Out> {
     let host = (*HOST.lock().unwrap_or_else(|e| e.into_inner()))?;

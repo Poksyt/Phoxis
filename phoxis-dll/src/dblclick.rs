@@ -109,10 +109,10 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
       continue
     }
     if ($p[0] -eq 'gat') {
-      # GameActivityToggle's button is the 32px left of the mic button (it has no accessibility node of its own)
+      # GameActivityToggle's button is 32px wide, 8px left of the mic button (it has no accessibility node of its own)
       $m = [Windows.Automation.AutomationElement]::FromHandle([IntPtr][long]$p[1]).FindFirst('Descendants', $mute)
       if ($m) {
-        $r = $m.Current.BoundingRectangle; $x = [double]$p[2]; $y = [double]$p[3]
+        $r = $m.Current.BoundingRectangle; $x = [double]$p[2] + $r.Width / 4; $y = [double]$p[3]
         if ($x -ge $r.X - $r.Width -and $x -lt $r.X -and $y -ge $r.Y -and $y -lt $r.Y + $r.Height) { [Console]::Out.WriteLine('gat'); [Console]::Out.Flush() }
       }
       continue
@@ -243,6 +243,9 @@ extern "system" fn wndproc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> i
         let mut p = [0i32; 2];
         unsafe { GetCursorPos(&mut p) };
         ask(&format!("nameat {} {}", p[0], p[1]));
+    }
+    if msg == 0x02A3 {
+        crate::gameactivity::left(); // WM_MOUSELEAVE
     }
     if matches!(msg, 0x0200 | 0x0201 | 0x0202) && crate::gameactivity::on_mouse(hwnd, msg) {
         crate::gameactivity::toggle(std::ptr::null_mut(), std::ptr::null_mut());

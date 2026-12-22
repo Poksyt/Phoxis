@@ -32,7 +32,7 @@ FN_ORDER = ['plain', 'div', 'heading', 'body', 'child_text', 'child_div',
             'ready_slot', 'stream_allowed', 'nitro_themes', 'nitro_theme_editor', 'nitro_icons', 'call_idle', 'vol_scale', 'vol_clamp',
             'sci_route', 'metrics_route', 'dsn1', 'dsn2', 'sci_event', 'trust_link', 'danger_ext',
             'node_new', 'node_style', 'icon_child', 'node_id',
-            'privacy_seen', 'privacy_set', 'session_of', 'session_ids', 'host_child', 'asset_slot', 'image_source', 'img', 'img_any',
+            'privacy_seen', 'privacy_set', 'session_of', 'session_ids', 'theme_of', 'host_child', 'asset_slot', 'image_source', 'img', 'img_any',
             'style_default', 'canvas_any', 'deferred_any', 'anchored', 'anchored_child', 'anchored_any',
             'edit_text_call', 'edit_text', 'history_lea', 'history_parse',
             # struct offsets
@@ -72,6 +72,7 @@ FEATURES = {
     'GameActivityToggle': ['panel_child', 'panel_child_call', 'node_new', 'node_style', 'icon_child', 'node_id'],
     'GameActivityToggle changing Discord\'s setting': ['privacy_set', 'privacy_changed', 'privacy_changed_call', 'session_of',
                                                    'session_ids', 'host_window', 'host_app'],
+    'Tooltips in Discord\'s own colors': ['theme_of'],
     'Dragging sliders': ['style_default', 'canvas_any'],
     'MediaPlayer pictures': ['asset_lookup', 'image_source', 'img', 'img_any', 'img_style'],
     'Popups': ['deferred_any', 'anchored', 'anchored_child', 'anchored_any'],
@@ -310,7 +311,9 @@ def _observer_stub(data, va, slot_name, f, target):
 ICON_CARRIERS = {'HammerRetry': 'shuffle', 'PuzzlePieceRetry': 'previous', 'PaintbrushThickRetry': 'play',
                  'PaintbrushThinRetry': 'pause', 'StickerRetry': 'next', 'WidgetsRetry': 'repeat',
                  'StageRetry': 'repeat-one', 'FlagRetry': 'open', 'CalendarRetry': 'volume-0',
-                 'GroupRetry': 'volume-1', 'ThreadRetry': 'volume-2', 'UserRetry': 'volume-3'}
+                 'GroupRetry': 'volume-1', 'ThreadRetry': 'volume-2', 'UserRetry': 'volume-3',
+                 'ChannelListRetry': 'game-on', 'ChatRetry': 'game-off-1', 'SlashRetry': 'game-off-2',
+                 'ExperimentalGameControllerLink': 'game-off-3', 'ExperimentalGameControllerTransfer': 'game-off-4'}
 
 
 def _icon_bundle(exe):

@@ -995,7 +995,7 @@ fn clip(s: &str, n: usize) -> String {
 }
 
 /// A screen colour (0x00BBGGRR) as GPUI's Hsla.
-fn hsla(c: u32) -> [f32; 4] {
+pub fn hsla(c: u32) -> [f32; 4] {
     let (r, g, b) = ((c & 0xff) as f32 / 255.0, (c >> 8 & 0xff) as f32 / 255.0, (c >> 16 & 0xff) as f32 / 255.0);
     let (max, min) = (r.max(g).max(b), r.min(g).min(b));
     let l = (max + min) / 2.0;

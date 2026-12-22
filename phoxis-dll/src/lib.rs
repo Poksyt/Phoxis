@@ -51,7 +51,7 @@ enum F {
     ReadySlot, StreamAllowed, NitroThemes, NitroThemeEditor, NitroIcons, CallIdle, VolScale, VolClamp,
     SciRoute, MetricsRoute, Dsn1, Dsn2, SciEvent, TrustLink, DangerExt,
     NodeNew, NodeStyle, IconChild, NodeId,
-    PrivacySeen, PrivacySet, SessionOf, SessionIds, HostChild, AssetSlot, ImageSource, Img, ImgAny,
+    PrivacySeen, PrivacySet, SessionOf, SessionIds, ThemeOf, HostChild, AssetSlot, ImageSource, Img, ImgAny,
     StyleDefault, CanvasAny, DeferredAny, Anchored, AnchoredChild, AnchoredAny, EditTextCall, EditText, HistoryLea, HistoryParse,
     // struct offsets, not addresses: read them with `off`
     ButtonClick, ButtonIcon, ButtonIconOnly, ButtonVariant, SwitchClick, ImgStyle,
@@ -1079,6 +1079,7 @@ fn panel_host(out: Out, host_div: Out, card: Out) -> Out {
         let bg = popup::player::panel_hsla();
         els.extend(native::notice_stack(&mut ui, bg));
         els.extend(popup::player::native_card(&mut ui));
+        els.extend(gameactivity::tooltip(&mut ui, native::host_bounds_now()));
     }
     let mut host = host_div;
     for el in els {

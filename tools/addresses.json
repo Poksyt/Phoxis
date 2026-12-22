@@ -183,6 +183,10 @@
   "ref": "8fe12c5",
   "new": "a3cbf95"
  },
+ "theme_of": {
+  "kind": "fn",
+  "new": "b6d8f80"
+ },
  "host_child": {
   "kind": "fn",
   "ref": "a5b3d20",

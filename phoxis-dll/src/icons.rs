@@ -13,6 +13,9 @@ pub const NEXT_ICON: &str = "StickerRetry";
 pub const REPEAT_ICON: &str = "WidgetsRetry";
 pub const REPEAT_ONE_ICON: &str = "StageRetry";
 pub const OPEN_ICON: &str = "FlagRetry";
+/// GameActivityToggle's controller, and it being crossed out step by step; the last one is the finished slash.
+pub const GAME_ON: &str = "ChannelListRetry";
+pub const GAME_OFF: [&str; 4] = ["ChatRetry", "SlashRetry", "ExperimentalGameControllerLink", "ExperimentalGameControllerTransfer"];
 
 /// The speaker for a volume of 0..100: muted at 0, then one to three waves.
 pub fn volume_icon(v: i32) -> &'static str {
@@ -48,8 +51,25 @@ pub fn cover_path(file: &str, key: &str) -> Option<&'static str> {
     Some(path)
 }
 
-/// Files Phoxis serves through Discord's asset lookup: the album cover.
+/// The asset path of a tooltip's arrow in these colours (Hsla): a 14px square with the arrow in its top 6px.
+pub fn arrow_path(bg: [f32; 4], border: [f32; 4]) -> &'static str {
+    let css = |[h, s, l, a]: [f32; 4]| format!("hsla({:.1},{:.1}%,{:.1}%,{a:.3})", h * 360.0, s * 100.0, l * 100.0);
+    crate::native::intern(&format!("{ARROW}{}/{}", css(bg), css(border)))
+}
+const ARROW: &str = "phoxis/arrow/";
+
+fn arrow(colors: &str) -> Option<&'static [u8]> {
+    let (bg, border) = colors.split_once('/')?;
+    let line = "M0 0.5 1 0.5 5.7 5.7a1.8 1.8 0 0 0 2.6 0L13 0.5 14 0.5";
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14" width="14" height="14"><path fill="{bg}" d="M0.5 0 1 0.5 5.7 5.7a1.8 1.8 0 0 0 2.6 0L13 0.5 13.5 0z"/><path fill="none" stroke="{border}" d="{line}"/><path fill="{bg}" d="M1.7 0h10.6v1h-10.6z"/></svg>"#);
+    Some(crate::native::intern(&svg).as_bytes())
+}
+
+/// Files Phoxis serves through Discord's asset lookup: the album cover, tooltip arrows.
 fn lookup(path: &[u8]) -> Option<&'static [u8]> {
+    if let Some(colors) = std::str::from_utf8(path).ok().and_then(|p| p.strip_prefix(ARROW)) {
+        return arrow(colors);
+    }
     let c = (*COVER.lock().unwrap_or_else(|e| e.into_inner()))?;
     (path == c.0.as_bytes()).then_some(c.1)
 }

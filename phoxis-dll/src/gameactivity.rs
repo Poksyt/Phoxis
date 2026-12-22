@@ -5,15 +5,17 @@
 //! The installer redirects the `row.child(mic_group)` call in the user panel's render function to a stub that runs
 //! `phoxis_page(row, PAGE_PANEL)`; `panel_button` adds a mana node (Discord's own UI tree) with the icon to that row.
 //! A click on a mana node is turned into a message for the user panel's update function, and the panel accepts only its
-//! own message type; so the node has no click handler. dblclick.rs sees the click instead: it is in the 32px left of
+//! own message type; so the node has no click handler. dblclick.rs sees the click instead: it is in the 32px left (8px off) of
 //! the mic button (found through UI Automation by its id, `user-panel-mute`).
+//!
+//! While games are hidden the icon has a slash, drawn stroke by stroke when that changes: a picture per step
+//! (icons::GAME_OFF). The tooltip is Phoxis's own element over the panel, made to look like Discord's.
 use std::ffi::c_void;
 
 use crate::{at, F};
 
 /// Pseudo page number the installer's user panel stub passes to `phoxis_page`.
 pub const PAGE_PANEL: u8 = 200;
-const ICON_GAME_CONTROLLER: &str = "GameController";
 const KEY: &str = "GameActivityToggle.hidden";
 
 pub fn hidden() -> bool {
@@ -28,7 +30,7 @@ pub fn hides_games() -> bool {
 // ---- hover and press, tracked from the window's mouse messages (the node is drawn by Discord, without states) ----
 
 /// The mic button's screen rectangle (x, y, w, h) from UI Automation and when it was read; the button is the same
-/// size, just left of it.
+/// size, left of it (see `beside`).
 static MUTE: std::sync::Mutex<Option<([i32; 4], std::time::Instant)>> = std::sync::Mutex::new(None);
 static ASKED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 /// 0 idle, 1 hovered, 2 pressed
@@ -57,6 +59,11 @@ pub fn set_mute_rect(r: [i32; 4]) {
     }
 }
 
+/// The button's rectangle from the mic button's: both are 32px wide, 8px apart.
+fn beside([x, y, w, h]: [i32; 4]) -> [i32; 4] {
+    [x - w - w / 4, y, w, h]
+}
+
 /// Whether the screen point is on the button: None while the mic's place isn't known (recently).
 fn hit(p: [i32; 2]) -> Option<bool> {
     let m = *MUTE.lock().unwrap_or_else(|e| e.into_inner());
@@ -64,7 +71,8 @@ fn hit(p: [i32; 2]) -> Option<bool> {
     if at.elapsed() > std::time::Duration::from_secs(5) {
         return None;
     }
-    Some(p[0] >= r[0] - r[2] && p[0] < r[0] && p[1] >= r[1] && p[1] < r[1] + r[3])
+    let [x, y, w, h] = beside(r);
+    Some(p[0] >= x && p[0] < x + w && p[1] >= y && p[1] < y + h)
 }
 
 /// Mouse messages of Discord's main window (from dblclick.rs). Returns true when the click was the button's.
@@ -87,7 +95,8 @@ pub fn on_mouse(hwnd: *mut c_void, msg: u32) -> bool {
             crate::dblclick::ask(&format!("rect {}", hwnd as isize));
         }
     }
-    let on = near && hit(p) == Some(true);
+    let place = if near { hit(p) } else { Some(false) };
+    let Some(on) = place else { return false }; // being asked for: stay as it is meanwhile
     let old = STATE.load(std::sync::atomic::Ordering::Relaxed);
     let new = match msg {
         0x0201 if on => 2,                // WM_LBUTTONDOWN
@@ -95,11 +104,70 @@ pub fn on_mouse(hwnd: *mut c_void, msg: u32) -> bool {
         _ if !on => 0,
         _ => if old == 2 { 2 } else { 1 },
     };
-    if new != old {
-        STATE.store(new, std::sync::atomic::Ordering::Relaxed);
-        redraw(hwnd);
-    }
+    set_state(new);
     msg == 0x0202 && on && old == 2
+}
+
+fn set_state(new: u8) {
+    let old = STATE.swap(new, std::sync::atomic::Ordering::Relaxed);
+    if new == old {
+        return;
+    }
+    if old == 0 {
+        *HOVERED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        animate(FADE_MS);
+    }
+    redraw(crate::dblclick::main_window());
+}
+
+/// The mouse left Discord's window (from dblclick.rs): it may have been on the button.
+pub fn left() {
+    let mut p = [0i32; 2];
+    unsafe { GetCursorPos(&mut p) };
+    if hit(p) != Some(true) {
+        set_state(0);
+    }
+}
+
+// ---- the slash and the tooltip's fade ----
+
+const SLASH_MS: u128 = 180;
+const FADE_MS: u128 = 100;
+/// When the button was last switched.
+static SWITCHED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// When the mouse came onto the button.
+static HOVERED: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+/// How far an animation of `ms` begun at `since` is, 0..1 (1 when it never began).
+fn progress(since: &std::sync::Mutex<Option<std::time::Instant>>, ms: u128) -> f32 {
+    since.lock().unwrap_or_else(|e| e.into_inner()).map_or(1.0, |t| (t.elapsed().as_millis() as f32 / ms as f32).min(1.0))
+}
+
+/// How much of the slash shows: 0 none .. icons::GAME_OFF.len() all of it.
+fn slash_step(off: bool, progress: f32) -> usize {
+    let shown = if off { progress } else { 1.0 - progress };
+    (shown * crate::icons::GAME_OFF.len() as f32).round() as usize
+}
+
+/// Keeps Discord drawing for `ms`.
+fn animate(ms: u128) {
+    std::thread::spawn(move || {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_millis() < ms + 20 {
+            if !crate::dblclick::draw() {
+                return; // can't: the change shows at once instead
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    });
+}
+
+fn set_hidden(hide: bool) {
+    if hidden() != hide {
+        *SWITCHED.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        animate(SLASH_MS);
+    }
+    crate::set_option(KEY, if hide { "1" } else { "0" });
 }
 
 /// After Discord handled a mouse message: over the button, show the hand like its other buttons.
@@ -109,8 +177,12 @@ pub fn cursor() {
     }
 }
 
-/// Makes Discord render again: a mouse move just above the real cursor and back (the hover change re-renders).
+/// Makes Discord render again; if it can't be asked to: a mouse move just above the real cursor and back (the hover
+/// change re-renders).
 fn redraw(hwnd: *mut c_void) {
+    if crate::dblclick::draw() {
+        return;
+    }
     let mut p = [0i32; 2];
     unsafe {
         GetCursorPos(&mut p);
@@ -124,6 +196,18 @@ fn redraw(hwnd: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn button_is_beside_the_mic() {
+        assert_eq!(beside([-906, 1387, 32, 32]), [-946, 1387, 32, 32]); // measured in Discord
+    }
+
+    #[test]
+    fn slash_steps() {
+        let all = crate::icons::GAME_OFF.len();
+        assert_eq!([slash_step(true, 0.0), slash_step(true, 1.0), slash_step(false, 0.0), slash_step(false, 1.0)], [0, all, all, 0]);
+        assert!((0..=20).map(|k| slash_step(true, k as f32 / 20.0)).is_sorted());
+    }
 
     #[test]
     fn reads_show_current_game() {
@@ -157,7 +241,7 @@ const SHARE_ACTIVITY: u8 = 22; // Discord's number for "Share my activity"
 
 extern "C" fn seen(_client: usize, kind: usize, value: usize, _: usize) {
     if kind as u8 == SHARE_ACTIVITY {
-        crate::set_option(KEY, if value & 1 != 0 { "0" } else { "1" });
+        set_hidden(value & 1 == 0);
         redraw(crate::dblclick::main_window());
     }
 }
@@ -308,12 +392,12 @@ pub fn on_settings_event(j: &str) {
 /// Makes the button match Discord's setting, when that is known.
 fn sync() {
     let hide = match SHARES.load(std::sync::atomic::Ordering::Relaxed) {
-        1 => "0",
-        2 => "1",
+        1 => false,
+        2 => true,
         _ => return,
     };
-    if crate::option(KEY).as_deref() != Some(hide) {
-        crate::set_option(KEY, hide);
+    if hidden() != hide {
+        set_hidden(hide);
         crate::log("GameActivityToggle: matched Discord's Share my activity");
         redraw(crate::dblclick::main_window());
     }
@@ -358,7 +442,7 @@ pub extern "C" fn toggle(_window: *mut c_void, _app: *mut c_void) {
         // Discord's setter needs its app while nothing else holds it: the panel's next render runs it
         PENDING.store(if now { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     }
-    crate::set_option(KEY, if now { "1" } else { "0" });
+    set_hidden(now);
     crate::log(&format!("GameActivityToggle: game activity hidden = {now} (Discord's setting too: {discord})"));
     redraw(crate::dblclick::main_window()); // so the icon changes, and the panel renders
 }
@@ -441,13 +525,94 @@ pub fn panel_button(row: *mut u8, cx: *mut c_void) -> *mut u8 {
             std::ptr::write_bytes(bg, 0, 0x48);
             *(bg.add(8) as *mut [f32; 4]) = c;
         }
-        if off {
+        let step = slash_step(off, progress(&SWITCHED, SLASH_MS));
+        if step > 0 {
             *(st.add(0x88) as *mut u32) = 1; // text color: Some(red)
             // the muted mic's red, a deeper one on light themes
             *(st.add(0x8c) as *mut [f32; 4]) = if light { [0.989, 0.65, 0.45, 1.0] } else { [0.993, 0.59, 0.51, 1.0] };
         }
-        let leaf = IconLeaf { kind: 6, size: 20.0, zero: [0; 16], id: crate::icon(ICON_GAME_CONTROLLER), one: 1 };
+        let icon = if step == 0 { crate::icons::GAME_ON } else { crate::icons::GAME_OFF[step - 1] };
+        let leaf = IconLeaf { kind: 6, size: 20.0, zero: [0; 16], id: crate::icon(icon), one: 1 };
         node = icon_child(node, &leaf);
         child(row, node)
     }
+}
+
+/// The tooltip over the button while the mouse is on it, for the user panel's host (at `host`, window coordinates).
+/// Sizes and colours are those of Discord's own (leyline's tooltip_view.rs): 14px medium text, 12 and 8px padding, 8px
+/// corners, a 1px border and an arrow.
+pub(crate) fn tooltip(ui: &mut crate::Ui, host: [f32; 4]) -> Option<crate::Out> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetDpiForWindow(h: *mut c_void) -> u32;
+    }
+    if !crate::enabled("GameActivityToggle") || STATE.load(std::sync::atomic::Ordering::Relaxed) == 0 || host[2] == 0.0 {
+        return None;
+    }
+    let [x, y, w, _] = beside(mute_rect()?);
+    let main = crate::dblclick::main_window();
+    let mut p = [x + w / 2, y]; // the middle of the button's top
+    unsafe { ScreenToClient(main, &mut p) };
+    let scale = unsafe { GetDpiForWindow(main) }.max(96) as f32 / 96.0;
+    let (x, y) = (p[0] as f32 / scale, p[1] as f32 / scale);
+    let [bg, border, text] = crate::theme::tooltip_colors();
+    let fade = progress(&HOVERED, FADE_MS);
+    const WIDTH: f32 = 300.0; // room to centre the tooltip in
+    const ARROW: f32 = 14.0; // the arrow's picture is square, the arrow its top 6px
+
+    let fill = |st: *mut u8, c: [f32; 4], radius: f32| unsafe {
+        let bg = st.add(0x150);
+        std::ptr::write_bytes(bg, 0, 0x48);
+        *(bg.add(8) as *mut [f32; 4]) = c;
+        for k in 0..4 {
+            *(st.add(0x130 + 8 * k) as *mut u64) = crate::px(radius);
+        }
+    };
+    let pad = |st: *mut u8, v: f32, h: f32| unsafe {
+        for (o, p) in [(0x198, v), (0x1a0, h), (0x1a8, v), (0x1b0, h)] {
+            *(st.add(o) as *mut u64) = crate::px(p);
+        }
+    };
+    let label = ui.text(if hidden() { "Enable Game Activity" } else { "Disable Game Activity" });
+    let label = ui.map(F::Body, label);
+    unsafe {
+        *(label.add(0x320) as *mut u16) += 1; // text style: from 14px normal to the next one, medium
+        *(label.add(0x2d8) as *mut u32) = 0; // colour: none of its own, so its style's
+        *(label.add(0x10 + 0x88) as *mut u32) = 1; // its style's text color: Some
+        *(label.add(0x10 + 0x8c) as *mut [f32; 4]) = text;
+    }
+    let inner = ui.flex(false, 0.0);
+    let st = ui.style(inner);
+    fill(st, bg, 7.0);
+    pad(st, 0.0, 11.0);
+    unsafe {
+        *(st.add(0x1f0) as *mut u64) = crate::px(32.0);
+        *st.add(0x279) = 4; // align_items: Center
+    }
+    let inner = ui.map2(F::ChildText, inner, label);
+    let bubble = ui.flex(false, 0.0);
+    let st = ui.style(bubble);
+    fill(st, border, 8.0);
+    pad(st, 1.0, 1.0);
+    let bubble = ui.map2(F::ChildDiv, bubble, inner);
+
+    let arrow = ui.flex(false, 0.0);
+    unsafe { *(ui.style(arrow).add(0x218) as *mut u64) = crate::px(-1.0) }; // margin-top: over the bubble's border
+    let picture = ui.image(crate::icons::arrow_path(bg, border), ARROW, 0.0);
+    let arrow = ui.child_any(arrow, picture);
+
+    let all = ui.flex(true, 0.0);
+    unsafe {
+        let st = ui.style(all);
+        *st.add(0x275) = 1; // position: Absolute, from the host's edges
+        *(st.add(0x1e0) as *mut u64) = crate::px(x - WIDTH / 2.0 - host[0]); // left
+        *(st.add(0x1d8) as *mut u64) = crate::px(host[1] + host[3] - y + 5.0 - (ARROW - 6.0)); // bottom: 5px above the button
+        *(st.add(0x1e8) as *mut u64) = crate::px(WIDTH);
+        *st.add(0x279) = 4; // align_items: Center
+        *(st.add(0x100) as *mut u64) = 1 | (fade.to_bits() as u64) << 32; // opacity
+    }
+    let all = ui.map2(F::ChildDiv, all, bubble);
+    let all = ui.map2(F::ChildDiv, all, arrow);
+    let el = ui.map(F::AnyEl, all);
+    Some(ui.deferred_with(el, 1 << 20))
 }
