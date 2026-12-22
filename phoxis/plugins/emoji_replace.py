@@ -46,32 +46,16 @@ def _assets(ctx):
     return cells['apple'], cells['twitter']
 
 
-def _find(exe, pattern, what):
-    ms = list(re.finditer(pattern, exe, re.S))
-    if len(ms) != 1:
-        raise RuntimeError(f'{what} not found ({len(ms)} matches): this Discord version is not supported yet')
-    return ms[0]
-
-
 def patch_exe(exe, ctx):
+    missing = [k for k in ('emoji_count', 'emoji_entries', 'emoji_chunks', 'emoji_blob', 'emoji_names') if k not in ctx.found]
+    if missing:
+        ctx.log(f'{NAME}: not found in this Discord version, so messages keep Discord\'s emoji: {", ".join(missing)}')
+        return exe
     apple, _ = _assets(ctx)
-    # cmp rdx, N-1; ja; imul rax, rdx, 0x14 (2.0.101652: lea rax, [rdx+rdx*4]); lea rcx, [entries]
-    m = _find(exe, rb'\x48\x81\xfa(....)\x0f\x87....(?:\x48\x6b\xc2\x14|\x48\x8d\x04\x92)\x48\x8d\x0d(....)', 'emoji entry table')
-    n_entries = struct.unpack('<I', m.group(1))[0] + 1
-    entries_off = pe.rva_to_off(exe, pe.rip_target(exe, m.start(2)))
-    # imul rdx, rax, 0xc; lea rax, [chunks]; ... lea rdx, [blob]
-    # (2.0.101652: lea rcx, [rax+rax*2]; lea rdx, [chunks]; mov eax, [rdx+rcx*4]; ... lea rdx, [blob]; add rdx, rax)
-    m = _find(exe, rb'(?:\x48\x6b\xd0\x0c\x48\x8d\x05(....)\x8b\x0c\x02|\x48\x8d\x0c\x40\x48\x8d\x15(....)\x8b\x04\x8a)'
-                   rb'.{0,40}?\x48\x8d\x15(....)\x48\x01(?:\xca|\xc2)', 'emoji chunk table')
-    chunk_ref = m.start(1) if m.group(1) else m.start(2)
-    chunks_off = pe.rva_to_off(exe, pe.rip_target(exe, chunk_ref))
-    blob_rva = pe.rip_target(exe, m.start(3))
+    n_entries = ctx.found['emoji_count'] + 1
+    entries_off, chunks_off, names_off = (pe.rva_to_off(exe, ctx.found[k]) for k in ('emoji_entries', 'emoji_chunks', 'emoji_names'))
+    blob_rva = ctx.found['emoji_blob']
     blob_off = pe.rva_to_off(exe, blob_rva)
-    # mov eax,[rcx]; mov edx,[rcx+4]; lea rcx,[..]; mov [rsp+20],rcx; lea r8,[names]; mov r9d, len
-    # (2.0.101652 slices it inline: lea rax, [names]; add rax, r8; sub r9, r8)
-    m = _find(exe, rb'\x8b\x01\x8b\x51\x04\x48\x8d\x0d....\x48\x89\x4c\x24\x20\x4c\x8d\x05(....)\x41\xb9'
-                   rb'|\x48\x8d\x05(....)\x4c\x01\xc0\x4d\x29\xc1', 'emoji name table')
-    names_off = pe.rva_to_off(exe, pe.rip_target(exe, m.start(1) if m.group(1) else m.start(2)))
 
     entries = [list(struct.unpack_from('<IIIHHI', exe, entries_off + 20 * i)) for i in range(n_entries)]
     chunks = [list(struct.unpack_from('<III', exe, chunks_off + 12 * i)) for i in range(max(e[3] for e in entries) + 1)]

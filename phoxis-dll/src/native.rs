@@ -210,7 +210,7 @@ pub fn media_button(ui: &mut Ui, id: &'static str, label: &'static str, k: u8) -
 /// An icon-only Discord button for the media player's card.
 pub fn media_icon_button(ui: &mut Ui, id: &'static str, icon: &str, k: u8) -> Out {
     let b = ui.icon_button(id, icon, crate::no_click);
-    unsafe { crate::click_id_at(b.add(0x2c0), Click::Media(k).pack()) };
+    unsafe { crate::click_id_at(b, Click::Media(k).pack()) };
     b
 }
 
@@ -370,7 +370,7 @@ fn notice_stack_at(ui: &mut Ui, bg: [f32; 4], host: [f32; 4]) -> Option<Out> {
         let col = text_col(ui, intern(title), intern(text));
         let card = ui.map2(F::ChildDiv, card, col);
         let close = ui.icon_button(intern(&format!("phoxis-notice-close-{id}")), "XSmall", crate::no_click);
-        unsafe { crate::click_id_at(close.add(0x2c0), Click::Dismiss(*id).pack()) };
+        unsafe { crate::click_id_at(close, Click::Dismiss(*id).pack()) };
         let card = ui.map2(F::ChildButton, card, close);
         stack = ui.map2(F::ChildDiv, stack, card);
     }
@@ -625,7 +625,7 @@ fn clipboard_set(s: &str) {
 /// A Discord button whose click runs `click(c)`.
 fn button_for(ui: &mut Ui, id: &'static str, label: &'static str, primary: bool, c: Click) -> Out {
     let b = ui.button(id, label, primary, crate::no_click);
-    unsafe { crate::click_id_at(b.add(0x2c0), c.pack()) };
+    unsafe { crate::click_id_at(b, c.pack()) };
     b
 }
 
@@ -641,7 +641,7 @@ pub fn settings_rows(ui: &mut Ui, p: usize, plugin_switch: Out) -> Vec<Out> {
         *st.add(0x279) = 4; // align_items: Center
     }
     let back = ui.icon_button("phoxis-settings-back", "ArrowSmallLeft", crate::no_click);
-    unsafe { crate::click_id_at(back.add(0x2c0), Click::Back.pack()) };
+    unsafe { crate::click_id_at(back, Click::Back.pack()) };
     let head = ui.map2(F::ChildButton, head, back);
     let col = text_col(ui, plugin.name, plugin.description);
     let head = ui.map2(F::ChildDiv, head, col);
@@ -849,7 +849,7 @@ fn slider(ui: &mut Ui, p: usize, o: usize, (min, max): (f32, f32), v: f32, unit:
         *(st.add(0x100) as *mut u64) = 1; // opacity 0
     }
     let b = button_for(ui, intern(&format!("phoxis-slider-{key}")), crate::SPACES, false, Click::Media(99));
-    unsafe { *b.add(0x32c) = 9 };
+    unsafe { crate::set_variant(b, 9) };
     let cover = ui.map2(F::ChildButton, cover, b);
     let outer = ui.map2(F::ChildDiv, outer, cover);
     let box_ = ui.map2(F::ChildDiv, box_, outer);
@@ -1064,7 +1064,7 @@ fn field(ui: &mut Ui, id: &'static str, editing: Option<crate::textedit::TextEdi
     }
     // a label of spaces as wide as the widest field: the button covers it all
     let b = button_for(ui, id, intern(&crate::SPACES.repeat(3)), false, on);
-    unsafe { *b.add(0x32c) = 9 };
+    unsafe { crate::set_variant(b, 9) };
     let cover = ui.map2(F::ChildButton, cover, b);
     ui.map2(F::ChildDiv, f, cover) // a div: the caller adds it with ChildDiv
 }

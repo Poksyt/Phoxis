@@ -883,7 +883,7 @@ pub fn native_card(ui: &mut crate::Ui) -> Option<crate::Out> {
             let b = media_icon_button(ui, id, icon, k);
             let active = (k == 3 && n.shuffle == 1) || (k == 4 && n.repeat > 0);
             if active {
-                unsafe { *b.add(0x32c) = 1 }; // variant Secondary: a neutral box (Active is Discord's green)
+                unsafe { crate::set_variant(b, 1) }; // variant Secondary: a neutral box (Active is Discord's green)
             }
             controls = ui.map2(F::ChildButton, controls, b);
         }
@@ -897,7 +897,7 @@ pub fn native_card(ui: &mut crate::Ui) -> Option<crate::Out> {
         controls = ui.map2(F::ChildDiv, controls, spacer);
         let v = media_icon_button(ui, "phoxis-media-volume", crate::icons::volume_icon(n.vol), 6);
         if VOLUME_MODE.load(Ordering::Relaxed) {
-            unsafe { *v.add(0x32c) = 1 };
+            unsafe { crate::set_variant(v, 1) };
         }
         controls = ui.map2(F::ChildButton, controls, v);
     }
@@ -1041,7 +1041,7 @@ fn bar(ui: &mut crate::Ui, which: u8, frac: f32) -> crate::Out {
     let id = if which == BAR_SEEK { "phoxis-media-seekbar" } else { "phoxis-media-volbar" };
     // a label of spaces makes the button as wide as the bar; opacity 0 hides it (and its hover box) but keeps the hits
     let b = crate::native::media_button(ui, id, crate::SPACES, 99);
-    unsafe { *b.add(0x32c) = 9 }; // variant ColorMix: transparent
+    unsafe { crate::set_variant(b, 9) }; // variant ColorMix: transparent
     let cover = ui.map2(F::ChildButton, cover, b);
     ui.map2(F::ChildDiv, outer, cover)
 }

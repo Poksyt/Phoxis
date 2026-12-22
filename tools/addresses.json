@@ -1,0 +1,494 @@
+{
+ "plain": {
+  "kind": "fn",
+  "ref": "a7ba007",
+  "new": "dce5663"
+ },
+ "div": {
+  "kind": "fn",
+  "ref": "a717920",
+  "new": "cfd50a0"
+ },
+ "heading": {
+  "kind": "fn",
+  "ref": "831a997",
+  "new": "96181aa"
+ },
+ "body": {
+  "kind": "fn",
+  "ref": "d40cfb9",
+  "new": "961e75e"
+ },
+ "child_text": {
+  "kind": "fn",
+  "ref": "a057b90",
+  "new": "b1eb160"
+ },
+ "child_div": {
+  "kind": "fn",
+  "ref": "a6604e0",
+  "new": "cf3e800"
+ },
+ "button": {
+  "kind": "fn",
+  "ref": "9036a07",
+  "new": "e7896cf"
+ },
+ "any_el": {
+  "kind": "fn",
+  "ref": "a7413f0",
+  "new": "cffdc80"
+ },
+ "frame_encode": {
+  "kind": "fn",
+  "ref": "e8abc30",
+  "new": "f1bd190"
+ },
+ "alloc": {
+  "kind": "fn",
+  "ref": "75653b0",
+  "new": "69901c0"
+ },
+ "line_shape": {
+  "kind": "fn",
+  "ref": "a6ae4c0",
+  "new": "cf815c0"
+ },
+ "body_copy": {
+  "kind": "fn",
+  "ref": "ac88020",
+  "new": "eed95b0"
+ },
+ "text_col": {
+  "kind": "fn",
+  "ref": "85eff",
+  "new": "855a674"
+ },
+ "switch_new": {
+  "kind": "fn",
+  "ref": "de9be1b",
+  "new": "f52a588"
+ },
+ "switch_on_click": {
+  "kind": "fn",
+  "ref": "5dbd8",
+  "new": "1d0f1e"
+ },
+ "switch_el": {
+  "kind": "fn",
+  "ref": "979c240",
+  "new": "aabc580"
+ },
+ "child_button": {
+  "kind": "fn",
+  "ref": "92c7800",
+  "new": "a5c76d0"
+ },
+ "child_el": {
+  "kind": "fn",
+  "ref": "a657f50",
+  "new": "cf35b10"
+ },
+ "style_of": {
+  "kind": "fn",
+  "ref": "a72dc70",
+  "new": "cfe9580"
+ },
+ "panel_child": {
+  "kind": "fn",
+  "ref": "11a4e95d",
+  "new": "11cf37e7"
+ },
+ "stream_allowed": {
+  "kind": "fn",
+  "ref": "ba26540",
+  "new": "cdf6070"
+ },
+ "call_idle": {
+  "kind": "fn",
+  "ref": "c735510",
+  "new": "c796bc0"
+ },
+ "danger_ext": {
+  "kind": "fn",
+  "ref": "ac01315",
+  "new": "f420679"
+ },
+ "node_new": {
+  "kind": "fn",
+  "ref": "96143b0",
+  "new": "af97d60"
+ },
+ "node_style": {
+  "kind": "fn",
+  "ref": "a2c5d2",
+  "new": "621e1d"
+ },
+ "icon_child": {
+  "kind": "fn",
+  "ref": "11a4eb74",
+  "new": "11cf39dc"
+ },
+ "node_id": {
+  "kind": "fn",
+  "ref": "156ccbe",
+  "new": "44c14"
+ },
+ "privacy_set": {
+  "kind": "fn",
+  "ref": "8dbbfef",
+  "new": "a149453"
+ },
+ "session_of": {
+  "kind": "fn",
+  "ref": "90315f3",
+  "new": "a41b46e"
+ },
+ "session_ids": {
+  "kind": "fn",
+  "ref": "8fe12c5",
+  "new": "a3cbf95"
+ },
+ "host_child": {
+  "kind": "fn",
+  "ref": "a5b3d20",
+  "new": "dcbcd50"
+ },
+ "image_source": {
+  "kind": "fn",
+  "ref": "a739960",
+  "new": "b9c8f80"
+ },
+ "img": {
+  "kind": "fn",
+  "ref": "a5b14a0",
+  "new": "dcb37a0"
+ },
+ "img_any": {
+  "kind": "fn",
+  "ref": "a5daa70",
+  "new": "d2ef064"
+ },
+ "style_default": {
+  "kind": "fn",
+  "ref": "a978da0",
+  "new": "cfef7d0"
+ },
+ "canvas_any": {
+  "kind": "fn",
+  "ref": "aa7ae30",
+  "new": "dc579a0"
+ },
+ "deferred_any": {
+  "kind": "fn",
+  "ref": "aa7bc40",
+  "new": "b10ed10"
+ },
+ "anchored": {
+  "kind": "fn",
+  "ref": "a9517b0",
+  "new": "b99de80"
+ },
+ "anchored_child": {
+  "kind": "fn",
+  "ref": "a65bf20",
+  "new": "cf394b0"
+ },
+ "anchored_any": {
+  "kind": "fn",
+  "ref": "a1e2140",
+  "new": "b10e9c0"
+ },
+ "edit_text": {
+  "kind": "fn",
+  "ref": "b2f5a50",
+  "new": "c03db60"
+ },
+ "history_parse": {
+  "kind": "fn",
+  "ref": "c9e8dd0",
+  "new": "d3a2d00"
+ },
+ "asset_lookup": {
+  "kind": "fn",
+  "ref": "afd6097",
+  "new": "e21ddf4"
+ },
+ "ready_apply": {
+  "kind": "fn",
+  "ref": "dab9b00",
+  "new": "cd25980"
+ },
+ "privacy_changed": {
+  "kind": "fn",
+  "ref": "c8334a0",
+  "new": "c8601f0"
+ },
+ "afk_timeout": {
+  "kind": "fn",
+  "ref": "c6ec6d0",
+  "new": "c7b4c50"
+ },
+ "page_view": {
+  "kind": "end",
+  "ref": "128bb8",
+  "new": "140dcd"
+ },
+ "page_label": {
+  "kind": "end",
+  "ref": "8ea3206",
+  "new": "a0a0d46"
+ },
+ "page_visible": {
+  "kind": "end",
+  "ref": "8ea3a36",
+  "new": "a0a1576"
+ },
+ "host_child_call": {
+  "kind": "rel",
+  "ref": "77d341e",
+  "new": "8d5ae02"
+ },
+ "panel_child_call": {
+  "kind": "rel",
+  "ref": "11a5cbe2",
+  "new": "12b5bbb3"
+ },
+ "ready_apply_call": {
+  "kind": "rel",
+  "ref": "d34cf34",
+  "new": "f1df881"
+ },
+ "privacy_changed_call": {
+  "kind": "rel",
+  "new": "795521e"
+ },
+ "edit_text_call": {
+  "kind": "at",
+  "ref": "704f664",
+  "new": "5fc3b74"
+ },
+ "body_copy_call": {
+  "kind": "at",
+  "ref": "b400d87",
+  "new": "d539d81"
+ },
+ "trust_link": {
+  "kind": "fn",
+  "ref": "109ba5a8",
+  "new": "10c2b619"
+ },
+ "vol_clamp": {
+  "kind": "at",
+  "ref": "87d4bf6",
+  "new": "9a93706"
+ },
+ "history_lea": {
+  "kind": "at",
+  "ref": "c3fa394",
+  "new": "c4f3c11"
+ },
+ "sci_event": {
+  "kind": "fn",
+  "ref": "10ded590",
+  "new": "11a3cffe"
+ },
+ "sci_route": {
+  "kind": "to",
+  "ref": "ccc560c",
+  "new": "d32dbbc"
+ },
+ "guild_versions": {
+  "kind": "at",
+  "new": "f18a070"
+ },
+ "typing_names": {
+  "kind": "at",
+  "ref": "e1c4de6",
+  "new": "f484e56"
+ },
+ "host_card": {
+  "kind": "end",
+  "ref": "77cebc7",
+  "new": "8d55eea"
+ },
+ "vol_scale_sites": {
+  "kind": "rel",
+  "ref": [
+   "8db79de",
+   "8e60bb1",
+   "8f08c67",
+   "8f08ccf",
+   "8f0c16d",
+   "8f0d8e7",
+   "8f0e621"
+  ],
+  "new": [
+   "a140a16",
+   "a168c72",
+   "a168dbc",
+   "a23b5da",
+   "a2d92f0",
+   "a2d9358",
+   "a2dc0ea",
+   "a2dd872",
+   "a2de754"
+  ]
+ },
+ "pos_max_d": {
+  "kind": "rel",
+  "ref": [
+   "8db79f6",
+   "8e60bc9",
+   "8f08c7f",
+   "8f0c185",
+   "8f0e639"
+  ],
+  "new": [
+   "a140a2e",
+   "a168c8a",
+   "a168dd4",
+   "a23b5f2",
+   "a2d9308",
+   "a2dc102",
+   "a2de76c"
+  ]
+ },
+ "pos_max_f": {
+  "kind": "rel",
+  "ref": [
+   "574bc73",
+   "5d1bd8c",
+   "5cf3020",
+   "5cf32da",
+   "5b6dec4",
+   "e13e17d",
+   "8f1db7f"
+  ],
+  "new": [
+   "456ffc3",
+   "479a8b0",
+   "4add745",
+   "4add9ff",
+   "4ae0944",
+   "790b0b8",
+   "a2eb456"
+  ]
+ },
+ "vol_max_f": {
+  "kind": "rel",
+  "ref": [
+   "c5843fe",
+   "c585e3e"
+  ],
+  "new": [
+   "c5f61de",
+   "c5f7c1e"
+  ]
+ },
+ "button_click": {
+  "kind": "disp",
+  "ref": [
+   "2380e2",
+   "bbda4e",
+   "1566070",
+   "1d06ad6"
+  ],
+  "new": [
+   "1b80b0",
+   "a54b14",
+   "f53bb5",
+   "15f14c5"
+  ]
+ },
+ "switch_click": {
+  "kind": "disp",
+  "ref": [
+   "5dc32",
+   "5dc47"
+  ],
+  "new": [
+   "1d0f78",
+   "1d0f8d"
+  ]
+ },
+ "img_style": {
+  "kind": "disp",
+  "ref": [
+   "84d7f82",
+   "ca42bd9"
+  ],
+  "new": [
+   "e125a52",
+   "d2deb36"
+  ]
+ },
+ "button_icon": {
+  "kind": "disp",
+  "ref": [
+   "143c652",
+   "5450432",
+   "907c2d",
+   "3eb7537"
+  ],
+  "new": [
+   "11962a0",
+   "42feac4",
+   "4e45c6",
+   "39d330a"
+  ]
+ },
+ "button_icon_only": {
+  "kind": "disp",
+  "ref": [
+   "54503fc",
+   "907bef",
+   "3eb74f4"
+  ],
+  "new": [
+   "42fea8e",
+   "4e4584",
+   "39d32c6"
+  ]
+ },
+ "button_variant": {
+  "kind": "disp",
+  "ref": [
+   "60fecaa",
+   "22051b0",
+   "62a5f1c",
+   "103495cf"
+  ],
+  "new": [
+   "52d5878",
+   "1a23050",
+   "5428d21",
+   "de3147b"
+  ]
+ },
+ "emoji_count": {
+  "kind": "imm",
+  "ref": "71e7f69",
+  "new": "610bed9"
+ },
+ "emoji_entries": {
+  "kind": "to",
+  "ref": "71e7f7a",
+  "new": "610beea"
+ },
+ "emoji_chunks": {
+  "kind": "to",
+  "ref": "71e8006",
+  "new": "610bf76"
+ },
+ "emoji_blob": {
+  "kind": "to",
+  "ref": "71e8026",
+  "new": "610bf96"
+ },
+ "emoji_names": {
+  "kind": "to",
+  "ref": "71e8359",
+  "new": "610c2c9"
+ }
+}

@@ -56,11 +56,9 @@ fn swap_sheets(on: bool) {
         .filter_map(|e| Some((e.file_name().to_string_lossy().strip_suffix(".png")?.to_string(), e.path())))
         .collect();
     let mut cache = vec![];
-    let data = std::env::var_os("LOCALAPPDATA").map(|l| Path::new(&l).join(format!("{flavour}-PhoenixData")).join("media"));
-    if let Some(d) = data {
-        walk(&d, &mut cache);
+    if let Some(d) = crate::data_dir() {
+        walk(&d.join("media"), &mut cache);
     }
-    walk(&install.join("phoenix").join("media"), &mut cache);
     for path in cache {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         let Some((_, png)) = sheets.iter().find(|(h, _)| name.len() >= 64 && name[..64] == **h) else { continue };

@@ -148,15 +148,13 @@ pub fn apply(on: bool) {
 
 pub fn always_trust(on: bool) {
     unsafe {
-        // the open-link function's last trust check, `je open` (0f 84 rel32), falls through to the confirm modal when the
-        // link isn't trusted: make it `jmp open; nop`, so every link opens directly
+        // fn(state, url, len, predicate) -> bool "domain is trusted": always true. The prologue is checked because a table
+        // from an older installer points somewhere else.
         let site = at(F::TrustLink);
         let orig = SAVED.lock().unwrap().iter().find(|x| x.0 == site).map(|x| x.1.clone())
             .unwrap_or_else(|| std::slice::from_raw_parts(site as *const u8, 6).to_vec());
-        if orig[..2] == [0x0f, 0x84] {
-            let target = site as i64 + 6 + i32::from_le_bytes([orig[2], orig[3], orig[4], orig[5]]) as i64;
-            let rel = ((target - (site as i64 + 5)) as i32).to_le_bytes();
-            patch(site, &[0xe9, rel[0], rel[1], rel[2], rel[3], 0x90], on);
+        if orig.starts_with(&[0x55, 0x41, 0x57]) {
+            patch(site, &[0xb0, 0x01, 0xc3], on);
         }
         // fn(extension) -> bool "can run code": always false
         patch(at(F::DangerExt), &[0x31, 0xc0, 0xc3], on);

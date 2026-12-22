@@ -44,18 +44,20 @@ extern "system" {
 #[derive(Clone, Copy)]
 #[repr(usize)]
 enum F {
-    Plain, Div, Style1, Style2, Style3, Spacing, Spacing2, Gap, Pad, Heading, Body, ChildText, ChildDiv,
-    Button, OnClick, Row, RowDiv, AnyEl, Pair, Loc1, Loc2, Loc3, TypingRoute, FrameEncode, Alloc, AfkTimeout, TypingNames, LineShape, BodyCopyCall, BodyCopy,
-    ItemsCenter, TextCol, Grow1, Grow2, Children, SwitchNew, SwitchOnClick, SwitchEl, ChildButton, ChildEl, StyleOf,
-    ButtonEl, PanelChild,
-    ReadySlot, StreamAllowed, StreamPresets, PremiumCaps,
-    CallIdle, VolToPos, VolScale, VolClamp,
+    Plain, Div, Heading, Body, ChildText, ChildDiv,
+    Button, AnyEl, TypingRoute, FrameEncode, Alloc, AfkTimeout, TypingNames, LineShape, GuildVersions, BodyCopyCall, BodyCopy,
+    TextCol, SwitchNew, SwitchOnClick, SwitchEl, ChildButton, ChildEl, StyleOf, PanelChild,
+    ReadySlot, StreamAllowed, CallIdle, VolScale, VolClamp,
     SciRoute, MetricsRoute, Dsn1, Dsn2, SciEvent, TrustLink, DangerExt,
     NodeNew, NodeStyle, IconChild, NodeId,
-    PrivacyCapture, PrivacySeen, PrivacySet, HostChild, AssetSlot, ImageSource, Img, ImgAny,
+    PrivacySeen, PrivacySet, SessionOf, SessionIds, HostChild, AssetSlot, ImageSource, Img, ImgAny,
     StyleDefault, CanvasAny, DeferredAny, Anchored, AnchoredChild, AnchoredAny, EditTextCall, EditText, HistoryLea, HistoryParse,
+    // struct offsets, not addresses: read them with `off`
+    ButtonClick, ButtonIcon, ButtonIconOnly, ButtonVariant, SwitchClick, ImgStyle,
+    // indexes into CALLER_REGS: the registers holding window and app where the user panel's card is added
+    HostWindow, HostApp,
 }
-const F_COUNT: usize = F::HistoryParse as usize + 1;
+const F_COUNT: usize = F::HostApp as usize + 1;
 const GITHUB: &str = "https://github.com/Poksyt/Phoxis";
 const PAGE_PHOXIS: u8 = 22;
 const PAGE_BACKUP: u8 = 24;
@@ -125,6 +127,11 @@ fn host() -> Option<&'static Host> {
 fn at(f: F) -> usize {
     let h = host().expect("phoxis table");
     h.base + h.rva[f as usize] as usize
+}
+
+/// A field's offset in one of Discord's structs, from the installer's table.
+fn off(f: F) -> usize {
+    host().expect("phoxis table").rva[f as usize] as usize
 }
 
 // ---- settings: %APPDATA%\Phoxis\settings.json, Vencord-style {"plugins": {"Name": {"enabled": bool, "option": ...}}};
@@ -457,17 +464,19 @@ const PLUGINS: &[Plugin] = &[
     },
 ];
 
-/// Phoenix marks you away ("afk") after min(your AFK setting, 10 min) without input; the threshold is computed on
-/// every check by `imul rcx,rax,1000; cmp rcx,600000; mov eax,600000; cmovb rax,rcx` (23 bytes, rax = ms).
-/// CustomIdle replaces that with its own value, and frames.rs shows you as idle while away.
+/// Phoenix marks you away ("afk") after min(your AFK setting, 10 min) without input: one function returns that in ms.
+/// CustomIdle makes it return its own value, and frames.rs shows you as idle while away.
 fn custom_idle(on: bool) {
-    const ORIGINAL: [u8; 23] = [0x48, 0x69, 0xc8, 0xe8, 0x03, 0, 0, 0x48, 0x81, 0xf9, 0xc0, 0x27, 0x09, 0, 0xb8, 0xc0, 0x27, 0x09, 0, 0x48, 0x0f, 0x42, 0xc1];
-    let mut code = ORIGINAL.to_vec();
+    if off(F::AfkTimeout) == 0 {
+        return;
+    }
+    static ORIGINAL: OnceLock<[u8; 6]> = OnceLock::new();
+    let original = *ORIGINAL.get_or_init(|| unsafe { *(at(F::AfkTimeout) as *const [u8; 6]) });
+    let mut code = original;
     if on {
         let ms = idle_minutes().map_or(0x7fff_ffff, |m| (m * 60_000).min(0x7fff_ffff)) as u32; // never: ~24 days
-        code = vec![0x48, 0xc7, 0xc0]; // mov rax, imm32
-        code.extend(ms.to_le_bytes());
-        code.resize(23, 0x90);
+        code = [0xb8, 0, 0, 0, 0, 0xc3]; // mov eax, ms; ret
+        code[1..5].copy_from_slice(&ms.to_le_bytes());
     }
     unsafe { write_mem(at(F::AfkTimeout), &code) }
 }
@@ -475,7 +484,7 @@ fn custom_idle(on: bool) {
 /// The typing indicator names 1-3 typers and says "Several people are typing..." above that (`cmp rax, 3` on
 /// count - 1). Raising the limit makes it name the first three people instead; the formatter already handles that.
 fn typing_tweaks(on: bool) {
-    unsafe { write_mem(at(F::TypingNames), &[if on { 0x7f } else { 3 }]) }
+    unsafe { write_mem(at(F::TypingNames) + 3, &[if on { 0x7f } else { 3 }]) }
 }
 
 /// None means never.
@@ -524,11 +533,11 @@ extern "C" fn on_button(h: *const Handler, _event: *mut c_void, window: *mut c_v
     unsafe { (*h)(window, cx) }
 }
 
-/// Button::on_click with our own closure: an Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)> holding the handler at
-/// +0x2c0 (box) and +0x2c8 (vtable). Discord's own on_click is generic, so its closure layout changes between builds.
+/// Button::on_click with our own closure: an Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)> holding the handler as
+/// (box, vtable). Discord's own on_click is generic, so its closure layout changes between builds.
 /// The button must be fresh from Button::new (no closure yet to drop).
 pub(crate) unsafe fn on_click_of(button: *mut u8, h: Handler) {
-    click_at(button.add(0x2c0), h)
+    click_at(button.add(off(F::ButtonClick)), h)
 }
 
 /// Stores `h` as an Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)> in a (box, vtable) slot pair that holds none yet.
@@ -574,15 +583,22 @@ extern "C" fn on_id_click(id: *const u64, _event: *mut c_void, _window: *mut c_v
     native::click(unsafe { *id });
 }
 
-/// Like `click_at`, for a slot that already holds a closure from `on_click_of` (made by `Ui::button`): its Rc box is
-/// ours, so it is reused to carry `id` and pointed at native::click.
-pub(crate) unsafe fn click_id_at(slot: *mut u8, id: u64) {
+/// Makes a button from `Ui::button` call native::click with `id`: its Rc box is ours (see `click_at`), so it is
+/// reused to carry the id.
+pub(crate) unsafe fn click_id_at(button: *mut u8, id: u64) {
+    let slot = button.add(off(F::ButtonClick));
     let rc = *(slot as *const *mut u64);
     if rc.is_null() {
         return;
     }
     *rc.add(2) = id;
     *(slot.add(8) as *mut *const IdClickVtable) = &ID_CLICK_VTABLE;
+}
+
+/// A button's look: Primary, Secondary, CriticalPrimary, CriticalSecondary, Active, OverlayPrimary, OverlaySecondary,
+/// Expressive, IconOnly, ColorMix (transparent).
+pub(crate) unsafe fn set_variant(button: *mut u8, v: u8) {
+    *button.add(off(F::ButtonVariant)) = v;
 }
 
 fn test_notice() {
@@ -649,25 +665,12 @@ impl Ui {
         unsafe { call!(F::Plain, fn(Out, *const u8, usize), o, s.as_ptr(), s.len()) };
         o
     }
-    fn div(&mut self, loc: F) -> Out {
-        let o = self.buf();
-        unsafe { call!(F::Div, fn(Out, usize), o, at(loc)) };
-        o
-    }
-    fn spaced(&mut self, f: F, src: Out, spacing: F, n: u8) -> Out {
-        let o = self.buf();
-        unsafe {
-            let v = call!(spacing, fn(u8) -> f32, n);
-            call!(f, fn(Out, Out, f32), o, src, v);
-        }
-        o
-    }
     fn button(&mut self, id: &'static str, label: &'static str, primary: bool, on_click: Handler) -> Out {
         let label = self.text(label);
         let b = self.buf();
         unsafe {
             call!(F::Button, fn(Out, *const u8, usize, Out), b, id.as_ptr(), id.len(), label);
-            *b.add(0x32c) = primary as u8 ^ 1; // 0 draws the filled (primary) style
+            set_variant(b, primary as u8 ^ 1);
             on_click_of(b, on_click);
         }
         b
@@ -678,9 +681,9 @@ impl Ui {
         let b = self.buf();
         unsafe {
             call!(F::Button, fn(Out, *const u8, usize, Out), b, id.as_ptr(), id.len(), label);
-            *b.add(0x32c) = 8; // variant IconOnly (Primary, Secondary, CriticalPrimary, CriticalSecondary, Active, OverlayPrimary, OverlaySecondary, Expressive, IconOnly)
-            *(b.add(0x312) as *mut u16) = icon(name);
-            *b.add(0x314) = 1; // icon only: the label is just the accessible name (as Discord's icon buttons do)
+            set_variant(b, 8);
+            *(b.add(off(F::ButtonIcon)) as *mut u16) = icon(name);
+            *b.add(off(F::ButtonIconOnly)) = 1; // icon only: the label is just the accessible name (as Discord's icon buttons do)
             on_click_of(b, on_click);
         }
         b
@@ -688,10 +691,29 @@ impl Ui {
     /// A settings row (title, subtitle, button) as an element.
     fn row(&mut self, title: &'static str, subtitle: &'static str, button: Out) -> Out {
         let (t, s) = (self.text(title), self.text(subtitle));
-        let r = self.buf();
-        unsafe { call!(F::Row, fn(Out, Out, Out, Out), r, t, s, button) };
-        let d = self.map(F::RowDiv, r);
-        self.map(F::AnyEl, d)
+        let text = self.map2(F::TextCol, t, s);
+        let row = self.flex(false, 16.0);
+        unsafe {
+            let st = self.style(text);
+            for o in [0xf0, 0xf8] {
+                *(st.add(o) as *mut u64) = 0x3f80_0000_0000_0001; // flex_grow and flex_shrink: 1
+            }
+            *(st.add(0x238) as *mut u64) = 2; // flex_basis: 0%
+            *(st.add(0x1f8) as *mut u64) = px(0.0); // min width
+            let st = self.style(row);
+            *st.add(0x279) = 4; // align_items: Center
+            *st.add(0x27c) = 6; // justify_content: SpaceBetween
+            for k in 0..4 {
+                *(st.add(0x198 + 8 * k) as *mut u64) = px(12.0);
+            }
+            for o in [0x220, 0x230] {
+                *(st.add(o) as *mut u64) = px(-12.0); // side margins: the text lines up with the page's heading
+            }
+            *(st.add(0x200) as *mut u64) = px(48.0); // min height
+        }
+        let row = self.map2(F::ChildDiv, row, text);
+        let row = self.map2(F::ChildButton, row, button);
+        self.map(F::AnyEl, row)
     }
     /// Discord's leyline Switch as an element; flipping it calls `on_switch` with `slot`.
     fn switch(&mut self, id: &'static str, checked: bool, slot: usize) -> Out {
@@ -704,7 +726,7 @@ impl Ui {
             *(data as *mut usize) = slot;
             call!(F::SwitchOnClick, fn(Out, Out, Out), with_click, sw, data);
             // on_click boxed our 24 bytes in an Rc<dyn Fn(&bool, &mut Window, &mut App)>; point it at our vtable
-            *(with_click.add(0x248) as *mut *const SwitchVtable) = &SWITCH_VTABLE;
+            *(with_click.add(off(F::SwitchClick) + 8) as *mut *const SwitchVtable) = &SWITCH_VTABLE;
             call!(F::SwitchEl, fn(Out, Out), el, with_click);
         }
         el
@@ -712,13 +734,16 @@ impl Ui {
     /// An image (GPUI's img) as an element: `path` loads through Discord's asset lookup (see icons::asset), shown
     /// `size` px square with rounded corners.
     fn image(&mut self, path: &'static str, size: f32, radius: f32) -> Out {
+        if off(F::ImgAny) == 0 {
+            return self.nothing();
+        }
         let src = self.buf();
         let img = self.buf();
         let el = self.buf();
         unsafe {
             call!(F::ImageSource, fn(Out, *const u8, usize), src, path.as_ptr(), path.len());
             call!(F::Img, fn(Out, Out), img, src);
-            let st = *(img.add(0x410) as *const *mut u8); // the image's style, as a div's
+            let st = *(img.add(off(F::ImgStyle)) as *const *mut u8); // the image's style, as a div's
             for o in [0x1e8, 0x1f0] {
                 *(st.add(o) as *mut u64) = px(size);
             }
@@ -729,6 +754,11 @@ impl Ui {
         }
         el
     }
+    /// An empty element, in place of one this Discord version can't make (its functions weren't found).
+    fn nothing(&mut self) -> Out {
+        let d = self.flex(false, 0.0);
+        self.map(F::AnyEl, d)
+    }
     /// GPUI's canvas as an element, filling its parent (absolutely placed): it draws nothing, but `prepaint` is called
     /// with the canvas's bounds (window coordinates, logical pixels) every frame it is drawn.
     fn canvas(&mut self, prepaint: &'static FnOnceVtable) -> Out {
@@ -737,6 +767,9 @@ impl Ui {
     /// `canvas` whose prepaint closure gets `data` (allocated with Discord's allocator, which frees it after the call;
     /// 1 for none).
     fn canvas_with(&mut self, prepaint: &'static FnOnceVtable, data: usize) -> Out {
+        if off(F::CanvasAny) == 0 {
+            return self.nothing();
+        }
         let c = self.buf();
         let el = self.buf();
         unsafe {
@@ -758,6 +791,9 @@ impl Ui {
     /// `el` painted after everything else in the window (on top of it), where it is laid out: GPUI's deferred, with a
     /// priority: higher ones paint later (above lower ones).
     fn deferred_with(&mut self, el: Out, priority: usize) -> Out {
+        if off(F::DeferredAny) == 0 {
+            return el;
+        }
         let d = self.buf();
         let out = self.buf();
         unsafe {
@@ -770,6 +806,9 @@ impl Ui {
     /// `el` pinned at a point of the window (logical px), by its `corner` (0 top left, 1 top right, 2 bottom left,
     /// 3 bottom right): GPUI's anchored, which places it at paint time, so scrolling doesn't move it.
     fn anchored(&mut self, el: Out, at: [f32; 2], corner: u8) -> Out {
+        if off(F::AnchoredAny) == 0 {
+            return el;
+        }
         let a = self.buf();
         let out = self.buf();
         unsafe {
@@ -785,9 +824,8 @@ impl Ui {
     }
     /// The div with `el` (any element) added as its last child.
     fn child_any(&mut self, d: Out, el: Out) -> Out {
-        let o = self.buf();
-        unsafe { call!(F::HostChild, fn(Out, Out, Out) -> Out, o, d, el) };
-        o
+        self.child_el(d, el);
+        d
     }
     /// Adds an element (a switch, another div made into an element) as the div's child.
     fn child_el(&mut self, d: Out, el: Out) {
@@ -801,10 +839,15 @@ impl Ui {
     }
     /// A flex div: row or column, with a gap.
     fn flex(&mut self, column: bool, gap: f32) -> Out {
-        let d = self.div(F::Loc1);
-        let d = self.map(F::Style1, d);
+        #[repr(C)]
+        struct Location(*const u8, usize, u32, u32); // core::panic::Location
+        unsafe impl Sync for Location {}
+        static HERE: Location = Location(b"phoxis\0".as_ptr(), 6, 1, 1);
+        let d = self.buf();
         unsafe {
+            call!(F::Div, fn(Out, *const Location), d, &HERE);
             let st = self.style(d);
+            *st.add(0x277) = 1; // display: Flex
             *st.add(0x278) = column as u8;
             for o in [0x1b8, 0x1c0] {
                 *(st.add(o) as *mut u64) = px(gap);
@@ -869,53 +912,24 @@ impl Ui {
         let d = self.map2(F::ChildText, d, t);
         self.map(F::AnyEl, d)
     }
-    /// A div holding two elements (the second optional).
-    fn pair(&mut self, a: Out, b: Option<Out>) -> Out {
-        let arr = self.buf();
-        unsafe {
-            *(arr as *mut u64) = 1;
-            std::ptr::copy_nonoverlapping(a, arr.add(8), 32);
-            *(arr.add(0x28) as *mut u64) = 1; // a null element pointer means "none", as in Discord's own code
-            if let Some(b) = b {
-                std::ptr::copy_nonoverlapping(b, arr.add(0x30), 32);
-            }
-        }
-        self.map(F::Pair, arr)
-    }
-    /// The page layout of Discord's Phoenix settings page: heading, description, then the rows.
+    /// A page as Discord's own settings pages look: heading, description, then the rows.
     fn page(&mut self, out: Out, title: &'static str, description: &'static str, rows: Vec<Out>) {
-        let c = self.div(F::Loc1);
-        let c = self.map(F::Style1, c);
-        let c = self.map(F::Style2, c);
-        let d = self.div(F::Loc2);
-        let d = self.map(F::Style1, d);
-        let d = self.map(F::Style2, d);
-        let d = self.spaced(F::Gap, d, F::Spacing, 4);
-        let header = self.spaced(F::Pad, d, F::Spacing2, 4);
-        let a = self.div(F::Loc3);
-        let a = self.map(F::Style1, a);
-        let a = self.map(F::Style3, a);
-        let a = self.spaced(F::Gap, a, F::Spacing, 8);
+        let header = self.flex(true, 4.0);
+        unsafe { *(self.style(header).add(0x1a8) as *mut u64) = px(20.0) }; // padding under it
         let h = self.text(title);
         let h = self.map(F::Heading, h);
-        let a = self.map2(F::ChildText, a, h);
-        let header = self.map2(F::ChildDiv, header, a);
+        let header = self.map2(F::ChildText, header, h);
         let t = self.text(description);
         let t = self.map(F::Body, t);
         let header = self.map2(F::ChildText, header, t);
-        let mut c = self.map2(F::ChildDiv, c, header);
-        // every value is moved exactly once: a div turned into an element is gone
-        let mut rows = rows.into_iter();
-        if let Some(first) = rows.next() {
-            let second = rows.next();
-            let mut list = self.pair(first, second);
-            for r in rows {
-                let prev = self.map(F::AnyEl, list);
-                list = self.pair(prev, Some(r));
-            }
-            c = self.map2(F::ChildDiv, c, list);
+        let page = self.flex(true, 0.0);
+        let page = self.map2(F::ChildDiv, page, header);
+        let list = self.flex(true, 8.0);
+        for r in rows {
+            self.child_el(list, r);
         }
-        unsafe { call!(F::AnyEl, fn(Out, Out), out, c) };
+        let page = self.map2(F::ChildDiv, page, list);
+        unsafe { call!(F::AnyEl, fn(Out, Out), out, page) };
     }
 }
 
@@ -951,20 +965,28 @@ extern "C" fn on_switch(data: *const usize, checked: u8, _window: *mut c_void, _
     }
 }
 
+/// Phoenix's data folder: <install folder>\phoenix, or %LOCALAPPDATA%\<flavour>-PhoenixData in versions before that.
+pub(crate) fn data_dir() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let root = exe.parent()?.parent()?;
+    let old = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+        .join(format!("{}-PhoenixData", root.file_name()?.to_string_lossy()));
+    Some(if old.is_dir() { old } else { root.join("phoenix") })
+}
+
 /// Closes Discord and starts it again once it has exited. Discord's child processes end with it (they are in its job),
 /// so the waiting relauncher is created through WMI, outside that job. It also clears Phoenix's boot-state, so a quick
 /// restart is not counted as a failed start (repeated ones make Discord fall back to its older client).
 pub(crate) fn restart_discord() {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe().unwrap_or_default().to_string_lossy().into_owned();
-    let flavour = std::path::Path::new(&exe).parent().and_then(|p| p.parent()).and_then(|p| p.file_name())
-        .map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    let boot_state = data_dir().unwrap_or_default().join("boot-state").to_string_lossy().into_owned();
     let q = |s: &str| format!("'{}'", s.replace('\'', "''")); // a PowerShell string literal
     let inner = format!(
         "Wait-Process -Id {} -ErrorAction SilentlyContinue; \
-         Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA {}) -Recurse -Force -ErrorAction SilentlyContinue; \
+         Remove-Item -LiteralPath {} -Recurse -Force -ErrorAction SilentlyContinue; \
          Start-Process -FilePath {} -WorkingDirectory {}",
-        std::process::id(), q(&format!("{flavour}-PhoenixData\\boot-state")), q(&exe),
+        std::process::id(), q(&boot_state), q(&exe),
         q(&std::path::Path::new(&exe).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()));
     let utf16: Vec<u8> = inner.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let line = format!("powershell -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}", base64(&utf16));
@@ -1029,6 +1051,7 @@ pub(crate) fn host_child_available() -> bool {
 /// Page 201: the user panel's host div gets MediaPlayer's card (when something plays), then the panel's own card.
 /// `host` and `card` are the arguments of Discord's `child(out, host, &card)`.
 fn panel_host(out: Out, host_div: Out, card: Out) -> Out {
+    gameactivity::apply_pending();
     let mut ui = Ui(Vec::with_capacity(64));
     let child = |o: Out, d: Out, e: Out| unsafe { call!(F::HostChild, fn(Out, Out, Out) -> Out, o, d, e) };
     let mut els = vec![];
@@ -1163,13 +1186,13 @@ fn draw_page(out: Out, page: u8) {
             }
         }
         let b = ui.button("phoxis-search", SPACES, false, filterbar::search);
-        unsafe { *b.add(0x32c) = 9 };
+        unsafe { set_variant(b, 9) };
         let cover = ui.map2(F::ChildButton, cover, b);
         let field = ui.map2(F::ChildDiv, field, cover);
         let filters = ui.map2(F::ChildDiv, filters, field);
         let shown = filterbar::FILTER.load(Ordering::Relaxed);
         let drop = ui.button("phoxis-filter", filterbar::FILTERS[shown as usize % 3], false, filterbar::menu);
-        unsafe { *(drop.add(0x312) as *mut u16) = icon(ICON_CHEVRON_DOWN) }; // Discord buttons have one icon slot, before the label
+        unsafe { *(drop.add(off(F::ButtonIcon)) as *mut u16) = icon(ICON_CHEVRON_DOWN) }; // Discord buttons have one icon slot, before the label
         let filters = ui.map2(F::ChildButton, filters, drop);
         rows.push(ui.map(F::AnyEl, filters));
         rows.push(ui.label("PLUGINS"));
@@ -1206,9 +1229,11 @@ pub extern "system" fn DllMain(_: *mut c_void, reason: u32, _: *mut c_void) -> i
         frames::install(at(F::FrameEncode));
         dblclick::start();
         redtext::install(at(F::LineShape));
+        gateway::full_servers(at(F::GuildVersions));
         fakenitro::install(at(F::BodyCopyCall), at(F::BodyCopy));
         gateway::install_edit_text(at(F::EditTextCall), at(F::EditText));
         gateway::install_history(at(F::HistoryLea), at(F::HistoryParse));
+        blockupdates::hold();
         relationships::install(at(F::ReadySlot));
         gameactivity::install();
         icons::install();

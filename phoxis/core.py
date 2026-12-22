@@ -2,7 +2,7 @@
 import ctypes, glob, hashlib, os, shutil, struct, subprocess, sys, time, zlib
 from types import SimpleNamespace
 
-from phoxis import pe
+from phoxis import match, pe
 from phoxis.plugins import emoji_replace, settings_section
 
 PLUGINS = [emoji_replace, settings_section]  # settings_section makes Discord.exe load phoxis.dll
@@ -44,7 +44,7 @@ def _ctx(inst, log):
 
 
 def _close_discord(inst, log):
-    """Close every process running from this install; returns whether Discord was running."""
+    """Close every process running from this install."""
     folder = os.path.dirname(inst.exe).lower() + os.sep
     k32, psapi = ctypes.windll.kernel32, ctypes.windll.psapi
     pids = (ctypes.c_uint32 * 8192)()
@@ -65,13 +65,13 @@ def _close_discord(inst, log):
     for _ in range(600):  # a killed process keeps its exe locked for a moment
         try:
             open(inst.exe, 'r+b').close()
-            return closed
+            return
         except PermissionError:
             time.sleep(0.05)
     raise RuntimeError('Discord.exe is still in use. Close Discord fully (also from the tray) and try again.')
 
 
-def _start_discord(inst):
+def start_discord(inst):
     # the one-file installer runs from a temp folder (sys._MEIPASS) that it points the DLL search path and environment
     # at; Discord must not inherit those, or it loads DLLs from there and the folder can't be removed on exit
     env = {k: v for k, v in os.environ.items() if not k.upper().startswith(('_PYI', '_MEI'))}
@@ -125,7 +125,7 @@ def _apply(orig, recipe):
 
 def _patched(orig, ctx, fresh=False):
     """Discord.exe with Phoxis: from a saved recipe when this build was patched before (about a second), otherwise
-    worked out from scratch (about a minute) and saved for next time."""
+    worked out from scratch and saved for next time."""
     key = _recipe_key(orig)
     for folder in () if fresh else (RECIPES, BUNDLED):
         path = os.path.join(folder, key + '.phr')
@@ -136,7 +136,8 @@ def _patched(orig, ctx, fresh=False):
                 return exe
             except (ValueError, zlib.error, struct.error):
                 pass
-    ctx.log('New Discord version: finding what to patch (about a minute, only this once)')
+    ctx.log('New Discord version: finding what to patch (only this once)')
+    ctx.found = match.find(orig)
     exe = bytearray(orig)
     for plugin in PLUGINS:
         exe = plugin.patch_exe(exe, ctx)
@@ -150,7 +151,7 @@ def install(inst, log=print, fresh=False):
         raise RuntimeError('phoxis.dll is missing from the installer.')
     ctx = _ctx(inst, log)
     log(f'Discord {inst.version} at {os.path.dirname(inst.exe)}')
-    was_running = _close_discord(inst, log)
+    _close_discord(inst, log)
     if not is_patched(inst.exe):
         os.makedirs(os.path.dirname(ctx.exe_backup), exist_ok=True)
         shutil.copy2(inst.exe, ctx.exe_backup)
@@ -168,16 +169,31 @@ def install(inst, log=print, fresh=False):
     log(f'Wrote the patched Discord.exe ({len(exe) // 2**20} MB)')
     for plugin in PLUGINS:
         plugin.patch_media(exe, ctx)
-    if was_running:
-        _start_discord(inst)
-        log('Started Discord again')
+    _start_on(inst, log)
     log('Installed')
 
 
 def repair(inst, log=print):
-    shutil.rmtree(os.path.join(HOME, 'cache'), ignore_errors=True)  # downloads again too
+    for path in glob.glob(os.path.join(HOME, 'cache', '*')):  # downloads again too
+        if os.path.isdir(path):
+            shutil.rmtree(path, ignore_errors=True)
+        elif os.path.basename(path) != 'messages.jsonl':  # MessageLogger's saved history
+            os.remove(path)
     shutil.rmtree(_ctx(inst, log).media_backup + '-apple', ignore_errors=True)  # redraws the picker emoji
     install(inst, log, fresh=True)
+
+
+def _start_on(inst, log):
+    """Points Discord's launcher at the build just patched (Phoxis's DLL may have held an unsupported update back)."""
+    path = os.path.join(inst.root, 'install-state', 'phoenix.toml')
+    if os.path.exists(path):
+        with open(path, encoding='utf-8') as f:
+            lines = f.read().splitlines()
+        new = [f'next = "{inst.version}"' if l.strip().startswith('next') else l for l in lines]
+        if new != lines:
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write(''.join(l + '\n' for l in new))
+            log(f'Discord starts {inst.version} from now on')
 
 
 def _unblock_updates(inst):
@@ -195,7 +211,7 @@ def _unblock_updates(inst):
 
 def uninstall(inst, log=print):
     ctx = _ctx(inst, log)
-    was_running = _close_discord(inst, log)
+    _close_discord(inst, log)
     if is_patched(inst.exe):
         if not os.path.exists(ctx.exe_backup):
             raise RuntimeError('No original Discord.exe backup for this version. Reinstall Discord to undo the changes.')
@@ -208,5 +224,3 @@ def uninstall(inst, log=print):
     _unblock_updates(inst)
     shutil.rmtree(os.path.dirname(ctx.exe_backup), ignore_errors=True)
     log('Uninstalled')
-    if was_running:
-        _start_discord(inst)

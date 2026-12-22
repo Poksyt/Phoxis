@@ -83,8 +83,15 @@ pub fn removed(old: &Snapshot, new: &Snapshot) -> Vec<(&'static str, String)> {
     out
 }
 
-/// `new` over `old`: categories READY didn't carry keep their old content.
-fn merged(old: &Snapshot, new: Snapshot) -> Snapshot {
+/// `new` over `old`: categories READY didn't carry keep their old content, servers it didn't name their old name.
+fn merged(old: &Snapshot, mut new: Snapshot) -> Snapshot {
+    if let (Some(o), Some(n)) = (&old.guilds, &mut new.guilds) {
+        for (id, name) in n.iter_mut().filter(|(id, name)| **name == format!("Server {id}")) {
+            if let Some(known) = o.get(id) {
+                *name = known.clone();
+            }
+        }
+    }
     Snapshot {
         friends: new.friends.or_else(|| old.friends.clone()),
         guilds: new.guilds.or_else(|| old.guilds.clone()),
@@ -269,6 +276,8 @@ mod tests {
         assert_eq!(gone, vec![("friend", "bob".to_string()), ("server", "Server 11".to_string())]); // groups not in `new`: untouched
         assert!(removed(&old, &parse(r#"{"relationships":[],"guilds":[]}"#)).is_empty()); // empty looks like a partial READY
         assert_eq!(merged(&old, new).groups, old.groups);
+        let nameless = parse(r#"{"guilds":[{"id":"10","data_mode":"partial"}]}"#);
+        assert_eq!(merged(&old, nameless).guilds.unwrap()["10"], "Testaus");
     }
 
     #[test]

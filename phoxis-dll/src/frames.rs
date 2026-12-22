@@ -27,16 +27,6 @@ pub(crate) fn abs_jmp(target: usize) -> [u8; 14] {
     b
 }
 
-/// Redirects `func` to `hook` and returns a trampoline that runs the original. The first 18 bytes must be the
-/// position-independent prologue `push rbp; push rsi; push rdi; sub rsp, imm32; lea rbp, [rsp+imm32]`.
-pub(crate) unsafe fn inline_hook(func: usize, hook: usize) -> Option<usize> {
-    let p = std::slice::from_raw_parts(func as *const u8, 18);
-    if p[..6] != [0x55, 0x56, 0x57, 0x48, 0x81, 0xec] || p[10..14] != [0x48, 0x8d, 0xac, 0x24] {
-        return None;
-    }
-    hook_prologue(func, hook, 18)
-}
-
 /// Copies the first `len` (>= 14) bytes of `func` into a trampoline and jumps from `func` to `hook`. The caller must
 /// have checked that those bytes are whole instructions without rip-relative operands.
 pub unsafe fn hook_prologue(func: usize, hook: usize, len: usize) -> Option<usize> {
@@ -54,8 +44,11 @@ pub unsafe fn hook_prologue(func: usize, hook: usize, len: usize) -> Option<usiz
 }
 
 pub fn install(encode: usize) {
+    // push rsi; sub rsp, 0x60; mov r8, rdx; mov rsi, rcx; mov rax, [rdx]
+    const START: [u8; 14] = [0x56, 0x48, 0x83, 0xec, 0x60, 0x49, 0x89, 0xd0, 0x48, 0x89, 0xce, 0x48, 0x8b, 0x02];
     unsafe {
-        match inline_hook(encode, hook as Encode as usize) {
+        let known = *(encode as *const [u8; 14]) == START;
+        match known.then(|| hook_prologue(encode, hook as Encode as usize, START.len())).flatten() {
             Some(t) => ORIGINAL = t,
             None => crate::log("frames: encoder prologue changed; IgnoreActivities and CustomRPC names are off"),
         }

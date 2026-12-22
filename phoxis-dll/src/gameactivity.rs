@@ -144,30 +144,16 @@ extern "system" {
 
 // ---- Discord's own "Share my activity" setting (Settings > Activity Privacy) ----
 //
-// Its switch's closure holds {h0, h1, kind}: a weak handle to Discord's client and the setting (22), and calls
-// set(kind, value, h0, h1, app). That handle exists only in the Activity Privacy page, so the installer's stubs hand
-// phoxis every such closure when that page builds its switches (`capture`) and every flip of them (`seen`). The app
-// (GPUI's &mut App) is the first field of the user panel's render Context, passed with the panel button.
+// Discord's setter is set(kind, value, h0, h1, app), where (h0, h1) names the logged-in session and app is GPUI's
+// &mut App. The user panel's view has both, so a click waits for its next render (`apply_pending`). The installer's
+// stub hands phoxis every flip of a switch on Discord's Activity Privacy page (`seen`).
 
 /// Posted to Discord's window to toggle on its UI thread (Discord's code must not run elsewhere).
 pub const WM_TOGGLE: u32 = 0x8050;
-const SHARE_ACTIVITY: u8 = 22; // Discord's number for "Share my activity" (seen flipping it on 101652)
-static HANDLE: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+const SHARE_ACTIVITY: u8 = 22; // Discord's number for "Share my activity"
 
-extern "C" fn capture(_rcx: usize, _rdx: usize, closure: *const usize, _r9: usize) {
-    unsafe {
-        if !closure.is_null() && *(closure as *const u8).add(0x10) == SHARE_ACTIVITY {
-            if HANDLE.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
-                crate::log("GameActivityToggle: found Discord's Share my activity switch");
-            }
-            *HANDLE.lock().unwrap_or_else(|e| e.into_inner()) = Some((*closure, *closure.add(1)));
-        }
-    }
-}
-
-extern "C" fn seen(kind: usize, value: usize, h0: usize, h1: usize) {
+extern "C" fn seen(_client: usize, kind: usize, value: usize, _: usize) {
     if kind as u8 == SHARE_ACTIVITY {
-        *HANDLE.lock().unwrap_or_else(|e| e.into_inner()) = Some((h0, h1));
         crate::set_option(KEY, if value & 1 != 0 { "0" } else { "1" });
         redraw(crate::dblclick::main_window());
     }
@@ -258,9 +244,11 @@ fn cached_settings() -> Option<Vec<u8>> {
         fn GetProcAddress(m: *mut c_void, n: *const u8) -> *mut c_void;
     }
     let exe = std::env::current_exe().ok()?;
-    let flavour = exe.parent()?.parent()?.file_name()?.to_string_lossy().into_owned();
-    let store = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(format!("{flavour}-PhoenixData")).join("store");
-    let db = std::fs::read_dir(store).ok()?.flatten().map(|d| d.path().join("cache.sqlite"))
+    let root = exe.parent()?.parent()?;
+    // Discord moved its data from %LOCALAPPDATA%\<flavour>-PhoenixData into its install folder
+    let old = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join(format!("{}-PhoenixData", root.file_name()?.to_string_lossy()));
+    let db = [root.join("phoenix"), old].iter().filter_map(|d| std::fs::read_dir(d.join("store")).ok()).flatten().flatten()
+        .map(|d| d.path().join("cache.sqlite"))
         .filter_map(|p| Some((std::fs::metadata(&p).ok()?.modified().ok()?, p))).max()?.1;
     unsafe {
         let name: Vec<u16> = "winsqlite3.dll\0".encode_utf16().collect();
@@ -332,77 +320,68 @@ fn sync() {
 pub fn apply(on: bool) {
     if on {
         std::thread::spawn(|| {
-            if SHARES.load(std::sync::atomic::Ordering::Relaxed) == 0 {
-                match cached_settings() {
-                    Some(p) => on_settings(&p, true),
-                    None => crate::log("GameActivityToggle: couldn't read Discord's cached settings"),
+            // Discord may still have its database locked while it starts
+            for _ in 0..5 {
+                if SHARES.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+                    break;
                 }
+                if let Some(p) = cached_settings() {
+                    on_settings(&p, true);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+            if SHARES.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                crate::log("GameActivityToggle: couldn't read Discord's cached settings");
             }
             sync();
         });
     }
 }
 
-/// Fills the installer's slots with `capture` and `seen`.
+/// Fills the installer's slot with `seen`.
 pub fn install() {
     unsafe {
-        crate::write_mem(at(F::PrivacyCapture), &(capture as extern "C" fn(usize, usize, *const usize, usize) as usize).to_le_bytes());
         crate::write_mem(at(F::PrivacySeen), &(seen as extern "C" fn(usize, usize, usize, usize) as usize).to_le_bytes());
     }
 }
 
-/// Switches game activity: Discord's own setting when its handle is known (Activity Privacy was opened this session),
-/// else only the presence filter in frames.rs. Runs on Discord's UI thread.
+/// Switches game activity: Discord's own setting when the installer found how, and the presence filter in frames.rs.
+/// Runs on Discord's UI thread.
 pub extern "C" fn toggle(_window: *mut c_void, _app: *mut c_void) {
     let now = !hidden();
-    let handle = HANDLE.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-    if handle {
-        // Discord's setter needs its app while nothing else holds it: the panel's next render (panel_button) runs it
+    let discord = crate::off(F::SessionOf) != 0;
+    if discord {
+        // Discord's setter needs its app while nothing else holds it: the panel's next render runs it
         PENDING.store(if now { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     }
     crate::set_option(KEY, if now { "1" } else { "0" });
-    crate::log(&format!("GameActivityToggle: game activity hidden = {now} (Discord's setting too: {handle})"));
+    crate::log(&format!("GameActivityToggle: game activity hidden = {now} (Discord's setting too: {discord})"));
     redraw(crate::dblclick::main_window()); // so the icon changes, and the panel renders
-}
-
-
-fn checked_read(a: usize) -> Option<usize> {
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn ReadProcessMemory(p: isize, a: usize, b: *mut usize, n: usize, r: *mut usize) -> i32;
-        fn GetCurrentProcess() -> isize;
-    }
-    let mut v = 0usize;
-    let mut got = 0usize;
-    (a > 0x10000 && unsafe { ReadProcessMemory(GetCurrentProcess(), a, &mut v, 8, &mut got) } != 0 && got == 8).then_some(v)
 }
 
 /// A change for Discord's setting waiting for the panel's render: 1 stop sharing, 2 share.
 static PENDING: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// Discord's App (&mut App), from the user panel's render: its stack frame keeps the App in several places, reached
-/// through the registers saved in crate::CALLER_REGS (rbx, rbp, rsi, r15). Found on 101652 by searching for the App
-/// the Share switch passes; used only when at least three of them agree.
-fn app_from_render() -> Option<usize> {
-    let r = unsafe { *std::ptr::addr_of!(crate::CALLER_REGS) };
-    let vals: Vec<usize> = [(r[0], 0x1d8), (r[1], 0x2e8), (r[3], 0x80), (r[7], 0x2e8)]
-        .iter().filter_map(|&(b, o)| checked_read(b.wrapping_add(o))).collect();
-    let best = vals.iter().copied().max_by_key(|v| vals.iter().filter(|w| *w == v).count())?;
-    (vals.iter().filter(|w| **w == best).count() >= 3 && checked_read(best).is_some()).then_some(best)
-}
-
-fn apply_pending() {
-    let app = app_from_render().unwrap_or(0);
+/// Runs a waiting change. Called first thing for page 201: its caller, the user panel's view, keeps its window and app
+/// in registers.
+pub(crate) fn apply_pending() {
     let p = PENDING.swap(0, std::sync::atomic::Ordering::Relaxed);
-    let handle = *HANDLE.lock().unwrap_or_else(|e| e.into_inner());
-    if p != 0 && app == 0 {
-        crate::log("GameActivityToggle: couldn't find Discord's app, only hiding the game from presence");
+    if p == 0 {
+        return;
     }
-    if let (1 | 2, Some((h0, h1)), true) = (p, handle, app != 0) {
-        let set: extern "C" fn(u32, u32, usize, usize, usize) = unsafe { std::mem::transmute(at(F::PrivacySet)) };
+    unsafe {
+        let regs = *std::ptr::addr_of!(crate::CALLER_REGS);
+        let (window, app) = (regs[crate::off(F::HostWindow)], regs[crate::off(F::HostApp)]);
+        let session_of: extern "C" fn(usize, usize) -> usize = std::mem::transmute(at(F::SessionOf));
+        let set: extern "C" fn(u32, u32, usize, usize, usize) = std::mem::transmute(at(F::PrivacySet));
+        let (h0, h1): (usize, usize);
+        // it returns a pair in rax and rdx, which `extern "C"` can't express here
+        std::arch::asm!("sub rsp, 32", "call {ids}", "add rsp, 32", ids = in(reg) at(F::SessionIds),
+            inout("rcx") session_of(window, app) => _, out("rax") h0, out("rdx") h1, clobber_abi("C"));
         set(SHARE_ACTIVITY as u32, (p == 2) as u32, h0, h1, app);
-        crate::log("GameActivityToggle: changed Discord's Share my activity");
     }
+    crate::log("GameActivityToggle: changed Discord's Share my activity");
 }
 
 /// Discord's icon leaf for mana nodes, as the mic/deafen chevrons use it.
@@ -417,9 +396,6 @@ struct IconLeaf {
 
 pub fn panel_button(row: *mut u8, cx: *mut c_void) -> *mut u8 {
     let _ = cx;
-    {
-        apply_pending();
-    }
     if row.is_null() || !crate::enabled("GameActivityToggle") {
         return row;
     }

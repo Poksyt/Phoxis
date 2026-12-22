@@ -27,11 +27,6 @@ def off_to_rva(exe, off):
     raise ValueError(f'offset {off:#x} is in no section')
 
 
-def rip_target(exe, disp_off):
-    """RVA that a rip-relative disp32 at file offset disp_off points to (instruction ends right after it)."""
-    return off_to_rva(exe, disp_off) + 4 + struct.unpack_from('<i', exe, disp_off)[0]
-
-
 def next_va(exe):
     last = max(headers(exe)[2], key=lambda s: s[2])
     return (last[2] + max(last[1], last[3]) + 0xfff) & ~0xfff

@@ -28,10 +28,9 @@ pub const RELATIONSHIP_ADD: usize = 10;
 pub const CHANNEL_CREATE: usize = 11;
 pub const CHANNEL_DELETE: usize = 12;
 pub const CHANNEL_RECIPIENT_REMOVE: usize = 13;
-/// USER_SETTINGS_PROTO_UPDATE, handled in two places (the installer numbers them 14 and 15)
-pub const SETTINGS_A: usize = 14;
-pub const SETTINGS_B: usize = 15;
-const EVENTS: usize = 16;
+/// USER_SETTINGS_PROTO_UPDATE, in a table of its own
+pub const SETTINGS: usize = 14;
+const EVENTS: usize = 15;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -73,7 +72,7 @@ extern "C" fn wrapper<const E: usize>(out: *mut u64, state: *mut c_void, ev: *co
             }
         }
     };
-    if E == SETTINGS_A || E == SETTINGS_B {
+    if E == SETTINGS {
         crate::theme::settings_changed(); // the theme may have changed
         crate::gameactivity::on_settings_event(json);
         return call(E, ev);
@@ -124,7 +123,7 @@ extern "C" fn wrapper<const E: usize>(out: *mut u64, state: *mut c_void, ev: *co
 
 const WRAPPERS: [Handler; EVENTS] =
     [wrapper::<0>, wrapper::<1>, wrapper::<2>, wrapper::<3>, wrapper::<4>, wrapper::<5>, wrapper::<6>, wrapper::<7>, wrapper::<8>, wrapper::<9>,
-     wrapper::<10>, wrapper::<11>, wrapper::<12>, wrapper::<13>, wrapper::<14>, wrapper::<15>];
+     wrapper::<10>, wrapper::<11>, wrapper::<12>, wrapper::<13>, wrapper::<14>];
 
 // ---- MessageLogger: deleted messages stay (in red), edits keep their old text (in gray) ----
 
@@ -140,6 +139,41 @@ struct Log {
     order: std::collections::VecDeque<String>,
     /// deleted messages we keep showing: (message id, channel id, guild id, the message JSON as shown)
     deleted: Vec<(String, String, Option<String>, String)>,
+    /// channels whose messages Discord has loaded
+    loaded: std::collections::HashSet<String>,
+    /// an empty channel's reply doesn't say which channel it is
+    empty_loaded: bool,
+}
+
+impl Log {
+    /// Adds a message, or its newer version; the oldest ones go when there are too many.
+    fn add(&mut self, id: String, m: Logged) {
+        if self.map.insert(id.clone(), m).is_none() {
+            self.order.push_back(id);
+            while self.order.len() > 5000 {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+    }
+
+    /// The messages of a channel being opened: those sent while Discord was closed never came as an event.
+    fn remember(&mut self, body: &str) {
+        let msgs = json::objects(body);
+        match msgs.first().and_then(|m| json::str_field(m, "channel_id")) {
+            Some(channel) => drop(self.loaded.insert(channel)),
+            None => self.empty_loaded = true,
+        }
+        for m in msgs.into_iter().rev() {
+            let author = json::object(m, "author").and_then(|a| json::str_field(a, "id"));
+            let (Some(id), Some(author)) = (json::str_field(m, "id"), author) else { continue };
+            if !self.map.contains_key(&id) && !self.deleted.iter().any(|d| d.0 == id) {
+                self.add(id, Logged { json: m.to_string(), author, history: vec![] });
+                LOG_CHANGED.store(true, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 fn logged() -> std::sync::MutexGuard<'static, Log> {
@@ -236,6 +270,17 @@ extern "C" fn edit_text_hook(out: *mut [usize; 3], message: usize) -> *mut [usiz
     r
 }
 
+/// At login Discord tells the server which versions of each server's data it has cached, and gets only the changes back:
+/// no server, channel, emoji or sticker names for the plugins. `mov r15, [rdx]` in the encoder of that map loads its
+/// first node; made `xor r15d, r15d` the map is empty, so everything is sent.
+pub fn full_servers(site: usize) {
+    if unsafe { *(site as *const [u8; 3]) } == [0x4c, 0x8b, 0x3a] {
+        unsafe { crate::write_mem(site, &[0x45, 0x31, 0xff]) };
+    } else {
+        crate::log("gateway: login data encoder not found; some server and emoji names may be missing");
+    }
+}
+
 /// Points the edit box's `call edit_text` at `edit_text_hook`.
 pub fn install_edit_text(call_site: usize, target: usize) {
     unsafe {
@@ -255,14 +300,16 @@ pub fn install_edit_text(call_site: usize, target: usize) {
 
 // ---- channels opened later: Phoenix loads their messages from the server (ops/history.rs), which knows nothing of
 // deleted messages or old versions. The installer finds the parser of that reply (a JSON array of messages, newest
-// first); its address is passed to the request helper by one `lea r8`, pointed here instead. ----
+// first); its address is stored in the request by one `lea rax`, pointed here instead. ----
 
 static HISTORY_PARSE: AtomicUsize = AtomicUsize::new(0);
 
 /// The reply with MessageLogger's view put back: old versions above edited messages, deleted ones (in red) in their
 /// place. None when there is nothing to change.
 fn with_logged(body: &str) -> Option<String> {
-    merged(body, &logged())
+    let mut l = logged();
+    l.remember(body);
+    merged(body, &l)
 }
 
 fn merged(body: &str, l: &Log) -> Option<String> {
@@ -284,7 +331,8 @@ fn merged(body: &str, l: &Log) -> Option<String> {
     // shortcut: a deleted message newer than this page goes in too (it may be an older page); Discord keeps one per id
     for (d, ch, _, shown) in &l.deleted {
         let d_id = d.parse::<u64>().unwrap_or(0);
-        if *ch == channel && d_id >= oldest && !out.iter().any(|o| o.0 == d_id) {
+        if *ch == channel && d_id >= oldest {
+            out.retain(|o| o.0 != d_id); // the server's reply can still hold a message deleted meanwhile
             out.push((d_id, shown.clone()));
             changed = true;
         }
@@ -311,10 +359,10 @@ extern "C" fn history_hook(out: usize, ptr: *const u8, len: usize) -> usize {
     }
 }
 
-/// Points the history request's `lea r8, [parser]` at `history_hook`.
+/// Points the history request's `lea rax, [parser]` at `history_hook`.
 pub fn install_history(lea: usize, parser: usize) {
     unsafe {
-        if lea == 0 || std::slice::from_raw_parts(lea as *const u8, 3) != [0x4c, 0x8d, 0x05] {
+        if lea == 0 || std::slice::from_raw_parts(lea as *const u8, 3) != [0x48, 0x8d, 0x05] {
             crate::log("MessageLogger: history loading changed; channels opened later lose deleted messages");
             return;
         }
@@ -383,15 +431,7 @@ fn message_logger(ev: usize, j: &str) -> Act {
             let id = json::str_field(j, "id");
             let author = json::object(j, "author").and_then(|a| json::str_field(a, "id"));
             let (Some(id), Some(author)) = (id, author) else { return Act::Pass };
-            let mut l = logged();
-            if l.map.insert(id.clone(), Logged { json: j.to_string(), author, history: vec![] }).is_none() {
-                l.order.push_back(id);
-                while l.order.len() > 5000 {
-                    if let Some(old) = l.order.pop_front() {
-                        l.map.remove(&old);
-                    }
-                }
-            }
+            logged().add(id, Logged { json: j.to_string(), author, history: vec![] });
             Act::Pass
         }
         MESSAGE_UPDATE => {
@@ -411,10 +451,13 @@ fn message_logger(ev: usize, j: &str) -> Act {
         MESSAGE_DELETE => {
             let Some(id) = json::str_field(j, "id") else { return Act::Drop };
             let mut l = logged();
-            let Some(m) = l.map.remove(&id) else {
+            let Some(mut m) = l.map.remove(&id) else {
                 crate::log("MessageLogger: a message it never saw was deleted");
                 return Act::Drop; // not seen since start: just keep it
             };
+            if let (None, Some(g)) = (json::str_field(&m.json, "guild_id"), json::str_field(j, "guild_id")) {
+                m.json = json::with_field(&m.json, "guild_id", &json::quote(&g)); // messages from history don't name it
+            }
             if (m.author == me && opt("ignoreSelf", false)) || !opt("logDeletes", true) || ignored(&m.json) {
                 return Act::Pass;
             }
@@ -423,10 +466,15 @@ fn message_logger(ev: usize, j: &str) -> Act {
             let red = text.lines().map(crate::redtext::mark).collect::<Vec<_>>().join("\n");
             let shown = with_history(&red, &m.history);
             let j = json::with_field(&m.json, "content", &json::quote(&shown));
+            let mut hidden = false;
             if let Some(channel) = json::str_field(&m.json, "channel_id") {
+                // Not opened yet: Discord's early copy of the message can win over the red one when it is, so that
+                // goes, and history_hook puts the red one in.
+                // shortcut: after an empty channel was opened this can't be told, so the copy stays
+                hidden = !l.empty_loaded && !l.loaded.contains(&channel);
                 l.deleted.push((id, channel, json::str_field(&m.json, "guild_id"), j.clone()));
             }
-            if m.author == me { Act::DeleteAsCreate(j) } else { Act::DeleteAsUpdate(j) }
+            if hidden { Act::Pass } else if m.author == me { Act::DeleteAsCreate(j) } else { Act::DeleteAsUpdate(j) }
         }
         MESSAGE_DELETE_BULK => if opt("logDeletes", true) { Act::Drop } else { Act::Pass },
         _ => Act::Pass,
@@ -466,10 +514,11 @@ fn world() -> std::sync::MutexGuard<'static, World> {
 }
 
 /// Your user id before any event names it: Phoenix keeps each signed-in account's cache in
-/// %LOCALAPPDATA%\Discord-PhoenixData\store\<user id>; the most recently used one is you.
+/// <Discord's install root>\phoenix\store\<user id>; the most recently used one is you.
 fn stored_me() -> String {
-    let Some(base) = std::env::var_os("LOCALAPPDATA") else { return String::new() };
-    let dir = std::path::Path::new(&base).join("Discord-PhoenixData").join("store");
+    let exe = std::env::current_exe().unwrap_or_default(); // <install root>\phoenix-<version>\Discord.exe
+    let Some(root) = exe.ancestors().nth(2) else { return String::new() };
+    let dir = root.join("phoenix").join("store");
     std::fs::read_dir(dir).into_iter().flatten().flatten()
         .filter(|e| e.file_name().to_string_lossy().chars().all(|c| c.is_ascii_digit()))
         .max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok())
@@ -688,6 +737,20 @@ mod tests {
         let ids: Vec<String> = json::objects(&out).iter().filter_map(|m| json::str_field(m, "id")).collect();
         assert_eq!(ids, ["30", "25", "20"]); // 5 is older than this page
         assert!(json::objects(&out)[2].contains("old (edited)"));
+        let stale = merged(r#"[{"id":"25","channel_id":"9","content":"still here"}]"#, &l).unwrap();
+        assert!(stale.contains("gone") && !stale.contains("still here"));
         assert_eq!(merged(r#"[{"id":"1","channel_id":"8","content":"x"}]"#, &l), None);
+    }
+
+    #[test]
+    fn remembers_loaded_messages() {
+        let mut l = Log::default();
+        l.add("20".into(), Logged { json: "seen live".into(), author: "1".into(), history: vec!["old".into()] });
+        l.remember(r#"[{"id":"30","content":"b","author":{"id":"2"}},{"id":"20","content":"a","author":{"id":"1"}},{"id":"10","content":"c","author":{"id":"2"}}]"#);
+        assert!(l.empty_loaded && l.loaded.is_empty()); // these don't name their channel
+        l.remember(r#"[{"id":"30","channel_id":"9","author":{"id":"2"}}]"#);
+        assert!(l.loaded.contains("9"));
+        assert_eq!(l.order, ["20", "10", "30"]); // oldest first, and what came live stays
+        assert_eq!((l.map["20"].json.as_str(), l.map["30"].author.as_str()), ("seen live", "2"));
     }
 }
