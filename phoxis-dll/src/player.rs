@@ -80,13 +80,38 @@ struct Now {
     art: String,
     win: usize,
     seek: bool,
+    rate: f64,    // playback speed
+    updated: i64, // when the app last told Windows its position (unix ms); -1: unknown
+    seeked: i64,  // when the helper did the last seek (unix ms)
     at: Option<Instant>,
 }
 
 impl Now {
     fn position(&self) -> i64 {
-        let gone = if self.playing { self.at.map_or(0, |t| t.elapsed().as_millis() as i64) } else { 0 };
-        (self.pos + gone).min(self.dur.max(0))
+        let gone = if self.playing { self.at.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0 * self.rate) } else { 0.0 };
+        (self.pos + gone as i64).min(self.dur.max(0))
+    }
+
+    /// Takes over from the last report without the timeline jumping: the apps' positions are a bit off each time, so a
+    /// small difference is only moved toward, and never by going back: the timeline waits instead. A report from before a seek (`stale`) doesn't move it.
+    fn follow(&mut self, old: &Now, stale: bool) {
+        if (&self.title, &self.artist, self.dur) != (&old.title, &old.artist, old.dur) {
+            return;
+        }
+        let (shown, off) = (old.position(), self.pos - old.position());
+        if stale {
+            self.pos = shown;
+        } else if self.playing && old.playing && off.abs() < 1500 {
+            self.pos = shown + off.max(0) / 8;
+            self.at = Some(Instant::now() + std::time::Duration::from_millis((-off).max(0) as u64 / 8));
+        }
+    }
+
+    /// Whether this report is from before the seek sent at `seek` (unix ms), at `now`: Windows keeps the old position
+    /// until the app updates it, for some apps only every 5 s, and an update in the first second can still be from before
+    /// the app did the seek. An app that ignores the seek is believed again after 10 s.
+    fn before(&self, seek: i64, now: i64) -> bool {
+        now - seek < 1500 || now - seek < 10_000 && self.updated > 0 && (self.seeked < seek || self.updated < self.seeked + 1000)
     }
 }
 
@@ -111,12 +136,26 @@ pub fn apply(on: bool) {
         start_helper();
         if !STARTED.swap(true, Ordering::SeqCst) {
             std::thread::spawn(|| unsafe { run_window() });
+            std::thread::spawn(tick);
         }
     } else {
         stop_helper();
         *NOW.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
     repaint();
+}
+
+/// Redraws the card each time its shown second changes, while something plays.
+fn tick() {
+    loop {
+        let playing = crate::enabled("MediaPlayer").then(now).flatten().filter(|n| n.playing && n.dur > 0 && n.position() < n.dur);
+        let playing_now = playing.is_some();
+        let wait = playing.map_or(500.0, |n| (1000 - n.position() % 1000) as f64 / n.rate + 5.0);
+        std::thread::sleep(std::time::Duration::from_millis(wait as u64));
+        if playing_now && native() {
+            crate::dblclick::draw();
+        }
+    }
 }
 
 fn repaint() {
@@ -189,12 +228,16 @@ fn start_helper() {
                     n.vol = old.vol;
                 }
             }
+            let stale = now.as_ref().is_some_and(|n| n.before(SEEK_AT.load(Ordering::Relaxed), unix_ms()));
             let changed = {
                 let old = NOW.lock().unwrap_or_else(|e| e.into_inner());
+                if let (Some(n), Some(old)) = (now.as_mut(), old.as_ref()) {
+                    n.follow(old, stale);
+                }
                 let key = |n: &Option<Now>| n.as_ref().map(|n| (n.title.clone(), n.artist.clone(), n.playing, n.shuffle, n.repeat, n.vol, n.app.clone()));
                 key(&old) != key(&now)
             };
-            if changed && native() {
+            if changed && native() && !crate::dblclick::draw() {
                 crate::native::redraw_soft();
             }
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -234,6 +277,9 @@ fn parse(line: &str) -> Option<Now> {
         art: str_field(line, "art").unwrap_or_default(),
         win: num("win").max(0) as usize,
         seek: num("seek") == 1,
+        rate: raw_field(line, "rate").and_then(|v| v.trim().parse().ok()).filter(|r| *r > 0.0).unwrap_or(1.0),
+        updated: num("updated"),
+        seeked: num("seeked"),
         at: Some(Instant::now()),
     })
 }
@@ -242,11 +288,46 @@ fn parse(line: &str) -> Option<Now> {
 #[test]
 fn parses_report() {
     let n = parse(r#"{"src":"system","app":"Brave Browser","title":"T","artist":"A","playing":true,"pos":5,"dur":10,"shuffle":-1,"repeat":-1,"vol":100,"art":"C:\\x","win":5,"seek":1}"#).unwrap();
-    assert!(n.playing && n.dur == 10 && n.vol == 100 && n.shuffle == -1 && n.art == "C:\\x");
+    assert!(n.playing && n.dur == 10 && n.vol == 100 && n.shuffle == -1 && n.art == "C:\\x" && n.rate == 1.0);
+}
+
+#[cfg(test)]
+#[test]
+fn timeline_follows() {
+    let at = |pos: i64, playing: bool| Now { title: "T".into(), playing, pos, dur: 100_000, rate: 1.0, at: Some(Instant::now()), ..Default::default() };
+    let after = |old: Now, mut new: Now, stale: bool| { new.follow(&old, stale); new.pos };
+    let near = |a: i64, b: i64| (a - b).abs() < 50; // the test's own time
+    assert!(near(after(at(10_000, true), at(10_800, true), false), 10_100)); // a bit behind: moved toward
+    let mut ahead = at(9_200, true);
+    ahead.follow(&at(10_000, true), false);
+    assert!(near(ahead.position(), 10_000) && ahead.at.unwrap() > Instant::now()); // a bit ahead: waits, never goes back
+    assert!(near(after(at(10_000, true), at(50_000, true), false), 50_000)); // seeked in the app: followed
+    assert!(near(after(at(50_000, true), at(10_000, true), true), 50_000)); // seeked here, the app is late: kept
+    assert!(near(after(at(10_000, true), at(10_300, false), false), 10_300)); // paused: the app's own place
+    assert!(near(after(at(50_000, false), at(10_000, false), true), 50_000)); // the same while paused
+    let report = |updated: i64| Now { updated, seeked: 100_050, ..Default::default() };
+    assert!(report(99_000).before(100_000, 104_000)); // the app hasn't updated its position since the seek
+    assert!(report(100_200).before(100_000, 104_000)); // it did just before doing the seek
+    assert!(!report(101_200).before(100_000, 104_000)); // it has
+    assert!(Now { seeked: 90_000, ..report(101_200) }.before(100_000, 102_000)); // the helper hasn't done the seek yet
+    assert!(!report(99_000).before(100_000, 111_000)); // it never will: believed again
+    assert!(report(-1).before(100_000, 101_000) && !report(-1).before(100_000, 102_000)); // Cider doesn't say
+    let fast = Now { rate: 2.0, at: Instant::now().checked_sub(std::time::Duration::from_secs(1)), ..at(10_000, true) };
+    assert!(near(fast.position(), 12_000));
+}
+
+/// When the last seek was sent (unix ms).
+static SEEK_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_millis() as i64)
 }
 
 fn send(cmd: &str) {
     use std::io::Write;
+    if cmd.starts_with("seek ") {
+        SEEK_AT.store(unix_ms(), Ordering::Relaxed);
+    }
     if let Some(c) = HELPER.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         if let Some(i) = c.stdin.as_mut() {
             let _ = writeln!(i, "{cmd}");

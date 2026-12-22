@@ -43,6 +43,30 @@ static MAIN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::ne
 pub fn main_window() -> *mut c_void {
     MAIN.load(std::sync::atomic::Ordering::Relaxed) as *mut c_void
 }
+
+/// The number Discord puts in its own messages to this window (it ignores them without it), read from its frame ones.
+static FRAME_KEY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// A redraw asked for here that Discord hasn't got to yet.
+static DRAWING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+const DRAW: u32 = 0x404; // GPUI's "force update": draws the window now
+
+/// Has Discord draw its window again. Unlike the posted mouse moves of filterbar::poke this isn't input: it doesn't
+/// count as you being active, and nothing under the mouse changes. False when that isn't possible (yet).
+pub fn draw() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    #[link(name = "user32")]
+    extern "system" {
+        fn IsIconic(h: *mut c_void) -> i32;
+    }
+    let (key, main) = (FRAME_KEY.load(Relaxed), main_window());
+    if key == 0 || main.is_null() {
+        return false;
+    }
+    if unsafe { IsIconic(main) } == 0 && !DRAWING.swap(true, Relaxed) && unsafe { PostMessageW(main, DRAW, key, 0) } == 0 {
+        DRAWING.store(false, Relaxed);
+    }
+    true
+}
 static LAST: Mutex<(i32, [i32; 2])> = Mutex::new((0, [0, 0]));
 
 const HELPER: &str = r#"
@@ -171,6 +195,11 @@ pub fn dragging() -> bool {
 }
 
 extern "system" fn wndproc(hwnd: *mut c_void, msg: u32, w: usize, l: isize) -> isize {
+    match msg {
+        0x40b..=0x40d => FRAME_KEY.store(w, std::sync::atomic::Ordering::Relaxed), // Discord's frame messages
+        DRAW => DRAWING.store(false, std::sync::atomic::Ordering::Relaxed),
+        _ => {}
+    }
     if msg == 0x0200 {
         if w & crate::filterbar::POKE != 0 {
             // Phoxis's own redraw nudge: straight to Discord, without the marker

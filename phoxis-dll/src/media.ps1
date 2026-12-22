@@ -57,6 +57,7 @@ $art = $env:PHOXIS_ART
 [void](New-Item -ItemType Directory -Force $art)
 $artKey = ''; $artFile = ''; $artFlip = 0
 $last = ''
+$seeked = 0             # when the last seek was done (unix ms)
 
 function Cider($method, $path, $body) {
   $m = New-Object System.Net.Http.HttpRequestMessage([System.Net.Http.HttpMethod]::new($method), "http://127.0.0.1:10767/api/v2/$path")
@@ -143,12 +144,13 @@ function State {
   # the position Windows reports is from its last update; add the time since while playing
   $pos = $tl.Position.TotalMilliseconds
   $playing = "$($info.PlaybackStatus)" -eq 'Playing'
-  if ($playing -and $tl.LastUpdatedTime.Year -gt 2000) { $pos += ([DateTimeOffset]::Now - $tl.LastUpdatedTime).TotalMilliseconds }
+  $rate = if ($info.PlaybackRate -gt 0) { [double]$info.PlaybackRate } else { 1.0 }
+  if ($playing -and $tl.LastUpdatedTime.Year -gt 2000) { $pos += ([DateTimeOffset]::Now - $tl.LastUpdatedTime).TotalMilliseconds * $rate }
   $dur = ($tl.EndTime - $tl.StartTime).TotalMilliseconds
   $rep = if (-not $c.IsRepeatEnabled) { -1 } else { @{ None = 0; Track = 1; List = 2 }["$($info.AutoRepeatMode)"] }
   $vol = [AppVolume]::Get($name)
   [ordered]@{ src = 'system'; app = "$app"; title = "$($props.Title)"; artist = "$($props.Artist)"; playing = $playing
-    pos = [int][math]::Min($pos, [math]::Max($dur, 0)); dur = [int]$dur
+    pos = [int][math]::Min($pos, [math]::Max($dur, 0)); dur = [int]$dur; rate = $rate; updated = $tl.LastUpdatedTime.ToUnixTimeMilliseconds(); seeked = $script:seeked
     shuffle = $(if ($c.IsShuffleEnabled) { [int][bool]$info.IsShuffleActive } else { -1 }); repeat = [int]$rep
     vol = $(if ($vol -lt 0) { -1 } else { [int][math]::Round($vol * 100) }); art = $script:artFile
     win = [long]($proc.MainWindowHandle); seek = [int][bool]$c.IsPlaybackPositionEnabled; proc = $name; aumid = $id }
@@ -180,7 +182,7 @@ function Run($cmd, $st) {
       $next = @{ None = 'List'; List = 'Track'; Track = 'None' }["$($s.GetPlaybackInfo().AutoRepeatMode)"]
       [void]$s.TryChangeAutoRepeatModeAsync([Windows.Media.MediaPlaybackAutoRepeatMode]$next)
     }
-    'seek' { [void]$s.TryChangePlaybackPositionAsync([long]$a[1] * 10000) }
+    'seek' { [void]$s.TryChangePlaybackPositionAsync([long]$a[1] * 10000); $script:seeked = [DateTimeOffset]::Now.ToUnixTimeMilliseconds() }
     'vol' { [AppVolume]::Set($st.proc, [float]([double]$a[1] / 100)) }
     'open' {
       # no window to show (closed to the tray): start the app again, which brings its window back
